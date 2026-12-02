@@ -126,7 +126,11 @@ After=network.target
 [Service]
 ExecStartPre=-/bin/bash -c '${RAGNAR_PATH}/kill_port_8000.sh; ip link set mon0 down >/dev/null 2>&1; iw dev mon0 del >/dev/null 2>&1; systemctl stop pwnagotchi 2>/dev/null; systemctl stop bettercap 2>/dev/null; true'
 EOF
-    if [ "$MODE" = "display" ]; then
+    if [ "$MODE" = "display" ] && [ "$EPD" = "epd7in3e" ]; then
+        # The PhotoPainter's colour panel is refreshed in full every time:
+        # no wipe on start (it would only add a 12 s white flash).
+        :
+    elif [ "$MODE" = "display" ]; then
         # Wipe the panel once on start, in a separate process (GPIO pins conflict
         # if shared with Display's EPDHelper). '-' so a failure never blocks start.
         echo "ExecStartPre=-/usr/bin/python3 -OO ${RAGNAR_PATH}/wipe_epd.py"

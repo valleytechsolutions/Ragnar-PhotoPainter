@@ -14,6 +14,8 @@ Two HATs have controls:
 - **1.44" ST7735S LCD HAT** — 3 keys (`KEY1`–`KEY3`) + a 5‑way joystick.
 
 > The other panels (GC9A01, SSD1306, the 3.5" SPI TFT) have no onboard buttons.
+> The Waveshare RPi Zero PhotoPainter (this fork) has two keys, see
+> [below](#waveshare-rpi-zero-photopainter-2-keys).
 
 ---
 
@@ -279,6 +281,20 @@ screens (page autoscroll moved to the `A` key), **Esc** goes back one step, Back
 flips the screen 180° instead of stepping through four rotations, and the footer hints
 name keyboard keys instead of `K1`-`K4`. Space, Backspace and Tab are still KEY1, KEY2
 and KEY3. Full table: [M5Stack CardputerZero](M5StackCardputerZero.md).
+
+## Waveshare RPi Zero PhotoPainter (2 keys)
+
+GPIO pins (BCM): `KEY1=5`, `KEY2=6`, changeable under **Config → PhotoPainter**.
+Each key press refreshes the 7.3" colour panel (about 12 s), so the keys act on
+whole screens:
+
+| Key | Press | Hold (1.2 s) |
+|---|---|---|
+| `KEY1` | Refresh now | Refresh now |
+| `KEY2` | Next screen: Dashboard, Network, System (Wardriving replaces the Dashboard while it runs) | Back to the Dashboard |
+
+In Network Diagnostic mode `KEY2` refreshes the one diagnostic screen. Full
+guide: [PhotoPainter](PHOTOPAINTER.md#the-keys).
 
 ## Notes
 

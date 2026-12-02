@@ -36,7 +36,12 @@ RAGNAR_ENTRYPOINT="Ragnar.py"
 SERVER_INSTALL=false
 TFT_MODE=false
 CARDPUTER_MODE=false
+PHOTOPAINTER_MODE=false
 GIT_WORKS=true
+
+# Where Ragnar is installed from: this fork adds the Waveshare RPi Zero
+# PhotoPainter. Ragnar itself is by Pierre Gode: https://github.com/PierreGode/Ragnar
+RAGNAR_REPO_URL="https://github.com/valleytechsolutions/Ragnar-PhotoPainter.git"
 
 # Platform detection variables
 OS_ID=""
@@ -64,7 +69,7 @@ IS_ARM=false
 #
 # Environment variables consulted in unattended mode (all optional):
 #   RAGNAR_PROFILE           epaper | tft | server-display | headless |
-#                            hbp0 | docker  (default: headless)
+#                            hbp0 | docker | photopainter  (default: headless)
 #   RAGNAR_DISPLAY           display driver id for epaper/tft profiles, e.g.
 #                            epd2in13_V4, gc9a01, ili9486, ssd1306, lcd1602 …
 #                            (default for tft: gc9a01; for epaper: epd2in13_V4)
@@ -119,7 +124,7 @@ show_progress() {
 # only means the screen stays blank, as it did before.
 SPLASH_STATE=""          # "" = not tried yet, "yes" = usable, "no" = give up
 SPLASH_DIR=""
-SPLASH_RAW="https://raw.githubusercontent.com/PierreGode/Ragnar/main"
+SPLASH_RAW="https://raw.githubusercontent.com/valleytechsolutions/Ragnar-PhotoPainter/main"   # this fork, see RAGNAR_REPO_URL
 SPLASH_FILES="ragnar_splash.py m5ioe1.py resources/waveshare_epd/st7789v2.py resources/fonts/Viking.TTF resources/fonts/Arial.ttf resources/fonts/ArialB.TTF resources/images/status/IDLE/IDLE1.bmp"
 
 # The built-in screen exists on this board only: the menu choice says so, or
@@ -1245,6 +1250,14 @@ install_pisugar_server() {
         return 0
     fi
 
+    # The PhotoPainter has its own battery and INA219 monitor (read by
+    # ups_hat.py), so there is nothing to ask either.
+    if [ "$PHOTOPAINTER_MODE" = true ]; then
+        log "INFO" "Skipping PiSugar server install (the PhotoPainter has its own battery monitor)"
+        echo -e "${GREEN}✓ PhotoPainter: built-in battery monitor, PiSugar not needed${NC}"
+        return 0
+    fi
+
     # Check if pisugar-server is already installed
     if command -v pisugar-server >/dev/null 2>&1 || systemctl list-unit-files pisugar-server.service >/dev/null 2>&1; then
         log "INFO" "PiSugar server is already installed"
@@ -1402,7 +1415,7 @@ setup_ragnar() {
             log "WARNING" "Existing install has no .git (tarball install) — reattaching to upstream"
             echo -e "${YELLOW}Reattaching this install to the git repository (your files are kept)...${NC}"
             if git init -q Ragnar 2>/dev/null \
-               && git -C Ragnar remote add origin https://github.com/PierreGode/Ragnar.git 2>/dev/null \
+               && git -C Ragnar remote add origin "$RAGNAR_REPO_URL" 2>/dev/null \
                && git -C Ragnar fetch --depth=1 origin main 2>/dev/null; then
                 # Mixed reset only: the working tree on disk is left untouched,
                 # so local edits and data files survive as ordinary changes.
@@ -1428,11 +1441,11 @@ setup_ragnar() {
         fi
         # Proceed with clone (falls back to wget tarball if git is broken)
         log "INFO" "Cloning ragnar repository"
-        if ! clone_or_download https://github.com/PierreGode/Ragnar.git Ragnar main; then
+        if ! clone_or_download "$RAGNAR_REPO_URL" Ragnar main; then
             log "ERROR" "Cannot obtain Ragnar repository — installation cannot continue"
             log "ERROR" "If git crashes with 'Illegal instruction', your git binary may be"
             log "ERROR" "compiled for a newer ARM architecture. Try: sudo apt reinstall git"
-            log "ERROR" "or download manually: wget https://github.com/PierreGode/Ragnar/archive/refs/heads/main.tar.gz"
+            log "ERROR" "or download manually: wget ${RAGNAR_REPO_URL%.git}/archive/refs/heads/main.tar.gz"
             clean_exit 1
         fi
     fi
@@ -1672,7 +1685,7 @@ print('SUCCESS: Set shared_config.json epd_type to $EPD_VERSION')
             python3 -c "import gpiozero" 2>/dev/null || unusable+=("e-Paper / SPI TFTs (gpiozero)")
             python3 -c "import lgpio" 2>/dev/null || unusable+=("GPIO displays on a Pi 5 (lgpio)")
         fi
-        for drv in gc9a01 st7735s st7789v2 ili9486 whisplay ssd1306 lcd1602 max7219; do
+        for drv in gc9a01 st7735s st7789v2 ili9486 whisplay ssd1306 lcd1602 max7219 epd7in3e; do
             [ -f "$ragnar_PATH/resources/waveshare_epd/${drv}.py" ] \
                 || unusable+=("${drv} (driver file missing)")
         done
@@ -1887,7 +1900,9 @@ setup_services() {
 
     local entrypoint_file="$RAGNAR_ENTRYPOINT"
     local wipe_exec=""
-    if [ "$HEADLESS_MODE" != true ]; then
+    # The PhotoPainter's colour panel is refreshed in full every time, so a
+    # wipe would only add a 12 s white flash to each start.
+    if [ "$HEADLESS_MODE" != true ] && [ "${EPD_VERSION:-}" != "epd7in3e" ]; then
         wipe_exec="yes"
     fi
     
@@ -2275,6 +2290,12 @@ resolve_profile_unattended() {
             RAGNAR_ENTRYPOINT="Ragnar.py"
             EPD_VERSION="st7789v2"
             ;;
+        photopainter)
+            SERVER_INSTALL=false; HEADLESS_MODE=false; TFT_MODE=false; PHOTOPAINTER_MODE=true
+            HEADLESS_VARIANT=""; HEADLESS_VARIANT_LABEL=""
+            RAGNAR_ENTRYPOINT="Ragnar.py"
+            EPD_VERSION="epd7in3e"
+            ;;
         server-display|display)
             SERVER_INSTALL=true; HEADLESS_MODE=false; TFT_MODE=false
             HEADLESS_VARIANT=""; HEADLESS_VARIANT_LABEL="Server install with display"
@@ -2515,6 +2536,7 @@ BANNER
         echo -e "   ${CYAN}*${YELLOW} 5)${CYAN} WiFi Pineapple Pager ${RED}(beta)                    ${NC}"
         echo -e "   ${CYAN}*${YELLOW} 6)${CYAN} Docker container (headless web UI)             ${NC}"
         echo -e "   ${CYAN}*${YELLOW} 7)${CYAN} M5Stack CardputerZero ${RED}(built-in LCD + keyboard)${NC}"
+        echo -e "   ${CYAN}*${YELLOW} 8)${CYAN} Waveshare RPi Zero PhotoPainter ${GREEN}(7.3\" colour e-Paper)${NC}"
     else
         echo -e "   ${CYAN}*${YELLOW} 1)${CYAN} Server install with display                    ${NC}"
         echo -e "   ${CYAN}*${YELLOW} 2)${CYAN} Server install (headless, no display)           ${NC}"
@@ -2707,6 +2729,23 @@ main() {
                     log "INFO" "M5Stack CardputerZero installation selected"
                     break
                     ;;
+                8)
+                    # Waveshare RPi Zero PhotoPainter: a Pi Zero carrier with a
+                    # built-in 7.3" six-colour e-Paper (E) panel, two keys and a
+                    # battery monitor. The panel is fixed, so the e-Paper
+                    # auto-detection (whose generic drivers switch the wrong
+                    # power pin on this board) is skipped.
+                    SERVER_INSTALL=false
+                    HEADLESS_MODE=false
+                    TFT_MODE=false
+                    PHOTOPAINTER_MODE=true
+                    HEADLESS_VARIANT=""
+                    HEADLESS_VARIANT_LABEL=""
+                    RAGNAR_ENTRYPOINT="Ragnar.py"
+                    EPD_VERSION="epd7in3e"
+                    log "INFO" "Waveshare RPi Zero PhotoPainter installation selected"
+                    break
+                    ;;
                 5)
                     log "INFO" "WiFi Pineapple Pager installation selected"
                     echo ""
@@ -2736,7 +2775,7 @@ main() {
                     clean_exit $docker_exit_code
                     ;;
                 *)
-                    echo -e "\n   ${RED}Invalid option. Please select 1, 2, 3, 4, 5, 6, or 7.${NC}"
+                    echo -e "\n   ${RED}Invalid option. Please select 1, 2, 3, 4, 5, 6, 7, or 8.${NC}"
                     sleep 1
                     ;;
             esac
@@ -2798,8 +2837,16 @@ main() {
     # so skip the interactive display-selection prompts entirely.
     if [ "$HEADLESS_MODE" != true ] && [ "$UNATTENDED" != true ]; then
 
+        # ── Waveshare RPi Zero PhotoPainter (built-in panel) ─────────────────
+        if [ "$PHOTOPAINTER_MODE" = true ]; then
+            EPD_VERSION="epd7in3e"
+            echo -e "\n${GREEN}✓ Waveshare RPi Zero PhotoPainter: 7.3\" e-Paper (E), six colours, 800x480${NC}"
+            echo -e "${CYAN}  KEY1 refreshes the screen; KEY2 shows the next screen (hold it for the dashboard).${NC}"
+            echo -e "${CYAN}  The panel refreshes at most every 5 minutes. See docs/PHOTOPAINTER.md to change that.${NC}"
+            log "INFO" "Display selected: epd7in3e (Waveshare RPi Zero PhotoPainter)"
+
         # ── TFT LCD display path ──────────────────────────────────────────────
-        if [ "$TFT_MODE" = true ]; then
+        elif [ "$TFT_MODE" = true ]; then
             echo -e "\n${BLUE}TFT LCD Display Setup${NC}"
             echo -e "${YELLOW}Installing SPI dependencies for TFT display...${NC}"
             pip3 install spidev --break-system-packages >/dev/null 2>&1
@@ -2912,6 +2959,7 @@ main() {
         echo -e "\n${BLUE}E-Paper Display Auto-Detection${NC}"
         echo -e "${YELLOW}I will now attempt to detect your e-Paper display.${NC}"
         echo -e "${YELLOW}This requires the display to be properly connected via SPI.${NC}"
+        echo -e "${YELLOW}Waveshare RPi Zero PhotoPainter? Answer n and pick 20 below: it is not auto-detected.${NC}"
         read -p "Is your e-Paper display connected? (y/n): " epd_connected
         
         if [[ "$epd_connected" =~ ^[Yy]$ ]]; then
@@ -3003,6 +3051,7 @@ except:
             echo "8.  epd2in9_V2   (2.9\"  128x296)"
             echo "9.  epd3in7      (3.7\"  280x480)"
             echo "10.  epd4in26     (4.26\" 800x480)"
+            echo "20.  epd7in3e     (7.3\"  800x480 colour, Waveshare RPi Zero PhotoPainter)"
             echo ""
             echo -e "${CYAN}  TFT LCD displays:${NC}"
             echo "11. GC9A01       (1.28\" Round 240x240)"
@@ -3030,7 +3079,7 @@ except:
             # ST7735S and Whisplay used to be missing, so owners of those two
             # screens had no way to pick them during install.
             while true; do
-                read -p "Enter your choice (1-19): " epd_choice
+                read -p "Enter your choice (1-20): " epd_choice
                 case $epd_choice in
                     1) EPD_VERSION="epd2in13"; break;;
                     2) EPD_VERSION="epd2in13_V2"; break;;
@@ -3050,12 +3099,13 @@ except:
                     16) EPD_VERSION="lcd1602"; break;;
                     17) EPD_VERSION="max7219_8panel"; break;;
                     18) EPD_VERSION="max7219_4panel"; break;;
+                    20) EPD_VERSION="epd7in3e"; PHOTOPAINTER_MODE=true; break;;
                     19)
                         select_headless_variant
                         EPD_VERSION=""
                         break
                         ;;
-                    *) echo -e "${RED}Invalid choice. Please select 1-19.${NC}";;
+                    *) echo -e "${RED}Invalid choice. Please select 1-20.${NC}";;
                 esac
             done
 

@@ -11524,7 +11524,8 @@ CONFIG_HARDWARE_KEYS = {
     'ref_height', 'gc9a01_mascot_color', 'ssd1306_i2c_address',
     'lcd1602_i2c_address', 'lcd1602_i2c_bus', 'display_brightness',
     'spi_clock_mhz', 'max7219_spi_port', 'max7219_spi_device',
-    'max7219_block_orientation',
+    'max7219_block_orientation', 'photopainter_key1_gpio',
+    'photopainter_key2_gpio', 'photopainter_keys_pull_up',
 }
 
 CONFIG_EXPORT_VERSION = 1
@@ -21924,7 +21925,7 @@ _VALID_DISPLAY_DRIVERS = {
     'epd2in13', 'epd2in13_V2', 'epd2in13_V3', 'epd2in13_V4', 'epd2in13b_V4',
     'epd2in7', 'epd2in7_V2', 'epd2in9_V2', 'epd3in7', 'epd4in26',
     'gc9a01', 'st7735s', 'st7789v2', 'ili9486', 'ili9488', 'whisplay', 'ssd1306',
-    'lcd1602', 'max7219_4panel', 'max7219_8panel',
+    'lcd1602', 'max7219_4panel', 'max7219_8panel', 'epd7in3e',
 }
 
 DISPLAY_MODE_SCRIPT = os.path.join(

@@ -623,9 +623,11 @@ def pi_menu_cases():
 
 def test_installer_cases_are_unique_and_docker_stays_reachable():
     labels, block = pi_menu_cases()
-    assert sorted(labels) == ["*", "1", "2", "3", "4", "5", "6", "7"]
+    assert sorted(labels) == ["*", "1", "2", "3", "4", "5", "6", "7", "8"]
     assert "deploy_docker" in block.split("                6)\n")[1].split(";;")[0]
     assert "CARDPUTER_MODE=true" in block.split("                7)\n")[1].split(";;")[0]
+    # this fork adds the Waveshare RPi Zero PhotoPainter as option 8
+    assert "PHOTOPAINTER_MODE=true" in block.split("                8)\n")[1].split(";;")[0]
 
 
 def test_installer_menu_matches_dispatch():

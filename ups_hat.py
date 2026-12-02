@@ -6,6 +6,7 @@ Battery monitor for Waveshare INA219-based UPS HATs.
 Supported boards (all carry an INA219 voltage/current monitor on I2C bus 1):
 
   0x43  UPS HAT (C)  - Pi Zero pogo-pin board, one 3.7 V Li-po cell
+        (the Waveshare RPi Zero PhotoPainter's battery monitor answers here too)
   0x42  UPS HAT / UPS HAT (B) - two 18650 cells in series (8.4 V pack)
 
 The percentage is Waveshare's own formula from their demo (`INA219.py`):
@@ -301,6 +302,12 @@ class UpsHatMonitor:
             return self._shunt_mv / SHUNT_OHMS
 
     def get_model(self):
+        # The Waveshare PhotoPainter's INA219 sits at the UPS HAT (C)'s
+        # address and reads the same way (Waveshare's demo for the board);
+        # name the board the user has.
+        cfg = getattr(self.shared_data, 'config', None) or {}
+        if self._address == 0x43 and cfg.get('epd_type') == 'epd7in3e':
+            return "Waveshare PhotoPainter battery"
         return self._model
 
 

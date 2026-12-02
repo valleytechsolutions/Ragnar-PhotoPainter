@@ -54,6 +54,7 @@ browse than search.
 
 ## Hardware & displays
 - [Display Buttons & Joystick Reference](DISPLAY_CONTROLS.md) — every HAT's key/joystick map
+- [Waveshare RPi Zero PhotoPainter](PHOTOPAINTER.md) — 7.3" six-colour e-Paper: install, screens, keys, refresh rules (this fork)
 - [M5Stack CardputerZero](M5StackCardputerZero.md) — built-in LCD + keyboard setup
 - [CardputerZero Caps, GPIO & Camera](CardputerZero-Caps.md) — how-to with examples: where each module is in the UI and how to use it
 - [Kiosk Mode](kiosk.md) — fullscreen Chromium dashboard on an attached screen

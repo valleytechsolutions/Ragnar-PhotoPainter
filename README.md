@@ -1,5 +1,14 @@
 ## Ragnar     <img width="105" height="150" alt="image" src="https://github.com/user-attachments/assets/463d32c7-f6ca-447c-b62b-f18f2429b2b2" />
 
+> [!NOTE]
+> **This is Ragnar-PhotoPainter, an unofficial port of Ragnar for the
+> [Waveshare RPi Zero PhotoPainter](https://www.waveshare.com/rpi-zero-photopainter-acce.htm)**
+> (7.3" six-colour e-Paper, 800×480). Ragnar is created by **Pierre Gode**; the
+> official project is [PierreGode/Ragnar](https://github.com/PierreGode/Ragnar). This
+> fork adds the PhotoPainter as a display and otherwise follows upstream. Setup:
+> **[PhotoPainter guide](docs/PHOTOPAINTER.md)**. Report PhotoPainter problems here,
+> everything else upstream.
+
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/J3J2EARPK)
 ![GitHub stars](https://img.shields.io/github/stars/PierreGode/Ragnar)
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=fff)
@@ -26,8 +35,9 @@ This README is a map, not a manual — each feature gets a couple of sentences a
 ## Quick Install
 
 ```bash
-wget https://raw.githubusercontent.com/PierreGode/Ragnar/main/install_ragnar.sh
+wget https://raw.githubusercontent.com/valleytechsolutions/Ragnar-PhotoPainter/main/install_ragnar.sh
 sudo chmod +x install_ragnar.sh && sudo ./install_ragnar.sh
+# On the Waveshare RPi Zero PhotoPainter: choose 8) Waveshare RPi Zero PhotoPainter.
 # On Raspberry Pi: choose e-Paper HAT, TFT LCD, server/headless, Pineapple Pager, or Docker container.
 # On other hardware: choose server install, Pineapple Pager, or Docker container.
 # It may take a while as many packages and modules will be installed. Reboot when it finishes.
@@ -86,7 +96,7 @@ Every feature below has a full guide in [`docs/`](docs). Short version here, det
 - **Ragnar Mesh — a Viking army, not a box** — links units over [Tailscale](https://tailscale.com) with **no controller**: each unit is born with a Viking name, publishes its own report and reads its peers', and is reachable by a stable private address through any NAT. The Mesh tab shows per-unit health, undervoltage, worst alert and a "degraded" state — filter/search/sort the fleet and, on a unit's node page, see the tailnet path (direct vs. DERP relay), run a live **trace route** or **ping**, and start a **bounded packet capture** whose `.pcap` streams back over the tailnet for Wireshark; peer API calls are authenticated by WireGuard identity (no shared secret). Includes Fleet Config export/import and unit-to-unit **file transfer**. When a Tailscale release is out, the Mesh tab offers **Update Tailscale** for the unit ([Keeping Tailscale up to date](docs/mesh.md#keeping-tailscale-up-to-date)). See the [Ragnar Mesh Guide](docs/mesh.md) and [Mesh Share & File Transfer](docs/mesh-share.md).
 
 ### Hardware, displays & interfaces
-- **Displays** — 2.13" e-Paper HAT; color TFT/OLED (GC9A01 1.28" round, ST7735S 1.44" HAT with keys + joystick, 3.5" SPI TFT ILI9486/9488, SSD1306 OLED); and MAX7219 8×8 LED matrix arrays. The 1.44" HAT's joystick drives [On-Screen Network Diagnostic Mode](docs/nettools.md#-on-screen-network-diagnostic-mode) and a wardriving carousel. Full mappings: [Display Buttons & Joystick Reference](docs/DISPLAY_CONTROLS.md).
+- **Displays** — 2.13" e-Paper HAT; the **7.3" six-colour e-Paper of the Waveshare RPi Zero PhotoPainter** with its own 800×480 colour screens, refresh limits and two keys (this fork, see the [PhotoPainter guide](docs/PHOTOPAINTER.md)); color TFT/OLED (GC9A01 1.28" round, ST7735S 1.44" HAT with keys + joystick, 3.5" SPI TFT ILI9486/9488, SSD1306 OLED); and MAX7219 8×8 LED matrix arrays. The 1.44" HAT's joystick drives [On-Screen Network Diagnostic Mode](docs/nettools.md#-on-screen-network-diagnostic-mode) and a wardriving carousel. Full mappings: [Display Buttons & Joystick Reference](docs/DISPLAY_CONTROLS.md).
 - **On-Screen Kiosk** (Pi server only) — drives an attached HDMI/DSI screen as a fullscreen Chromium dashboard, with a handheld escape hatch (Hackberry Pi CM5). Needs 2GB+ RAM. See [Kiosk Mode](docs/kiosk.md).
 - **WiFi Pineapple Pager** — deploy Ragnar to the Pager as a native payload with a full-color LCD, buttons and LED status. Based on **brAinphreAk**'s [PagerBjorn / Loki](https://github.com/pineapple-pager-projects/pineapple_pager_loki). See [Pager Guide](docs/pager.md).
 - **PiSugar 3 button** — physical button to swap between Ragnar and Pwnagotchi modes (see below).
@@ -116,7 +126,7 @@ Every feature below has a full guide in [`docs/`](docs). Short version here, det
 
 - 64-bit Raspberry Pi OS (Debian Trixie, kernel 6.12+)
 - Username and hostname set to `ragnar`
-- 2.13-inch e-Paper HAT connected to GPIO pins (for display mode)
+- 2.13-inch e-Paper HAT connected to GPIO pins (for display mode), or the [Waveshare RPi Zero PhotoPainter](docs/PHOTOPAINTER.md) with a Pi Zero 2 W
 - For 32-bit systems, use Ragnar's predecessor [Bjorn](https://github.com/infinition/Bjorn)
 - Compressed swap in RAM (zram, twice the RAM) is set up and switched on by the installer and both updaters, including on Kali/Debian where it used to stay off — it is what keeps a 512 MB Pi Zero 2 W from stalling and being reset by the watchdog. See [swap (zram)](docs/INSTALL.md#a-pi-zero-keeps-rebooting-or-freezing--swap-zram).
 
@@ -212,6 +222,7 @@ Ragnar is built on the shoulders of great work by others:
 | [Pwnagotchi](https://github.com/jayofelony/pwnagotchi) | jayofelony | side by side Ragnar Pwnagotchi install with swap function |
 | [RuView](https://github.com/ruvnet/ruview) | ruvnet | WiFi-CSI sensing engine and ESP32 CSI-node firmware behind [RuSense](docs/rusense.md) — camera-free presence, motion, people-count, pose and vital-sign sensing. Ragnar vendors bins from the [PierreGode/RuView](https://github.com/PierreGode/RuView) fork |
 | Networking and more | [Solarflere](https://www.instagram.com/solarflere) | Co-author of the [Authority Verification](docs/nettools.md) suite (Diagnostics by OSI layer, Interfaces) |
+| [RPi Zero PhotoPainter](https://github.com/waveshareteam/RPi_Zero_PhotoPainter) | Waveshare team | The 7.3" e-Paper (E) panel's command sequence and the board's pin map, kept in this fork's PhotoPainter driver (`resources/waveshare_epd/epd7in3e.py`) |
 
 > **[CREDITS.md](docs/CREDITS.md)** — Solarflere identified and curated the CVE corpus behind Ragnar's passive detection suite — **422 CVEs detected** from the wire, 514 named (CVE-1999-0113 → CVE-2026-132825). See the full writeup and numbers there, and the **[CVE Index](docs/CVE.md)** for every CVE with its detector and status.
 

@@ -69,7 +69,7 @@ if [ ! -d "$ragnar_PATH/.git" ]; then
     echo -e "${YELLOW}No .git found — this box was installed from a tarball.${NC}"
     echo -e "${BLUE}Reattaching it to the upstream repository (your files are kept)...${NC}"
     if git init -q "$ragnar_PATH" 2>/dev/null \
-       && git -C "$ragnar_PATH" remote add origin https://github.com/PierreGode/Ragnar.git 2>/dev/null \
+       && git -C "$ragnar_PATH" remote add origin https://github.com/valleytechsolutions/Ragnar-PhotoPainter.git 2>/dev/null \
        && git -C "$ragnar_PATH" fetch --depth=1 origin main 2>/dev/null; then
         # Point main at upstream WITHOUT touching the working tree, so the files
         # already on disk (including local data) survive. Anything that differs
