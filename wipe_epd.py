@@ -64,6 +64,11 @@ def main() -> int:
         except Exception as exc:
             print(f"wipe_epd: start-up picture not shown ({exc})", file=sys.stderr)
             return 0
+    if epd_type == "epd7in3e":
+        # Waveshare PhotoPainter: every update of its colour panel is a full
+        # refresh anyway, so a wipe would only add a 12 s white flash.
+        print("wipe_epd: epd7in3e (PhotoPainter) needs no wipe, skipping")
+        return 0
     _NON_EPD_TYPES = ("max7219_4panel", "max7219_8panel", "ssd1306", "gc9a01")
     if epd_type in _NON_EPD_TYPES:
         print(f"wipe_epd: {epd_type} is not an e-paper display, skipping wipe")

@@ -53,6 +53,7 @@ DISPLAYS=(
     "epd2in9_V2|epd2in9_V2   2.9\"  e-Paper 128x296"
     "epd3in7|epd3in7      3.7\"  e-Paper 280x480"
     "epd4in26|epd4in26     4.26\" e-Paper 800x480"
+    "epd7in3e|epd7in3e     7.3\"  colour e-Paper 800x480 (Waveshare RPi Zero PhotoPainter)"
     "gc9a01|GC9A01       1.28\" round TFT 240x240"
     "st7789v2|ST7789V3     1.9\" M5Stack CardputerZero 320x170"
     "ili9486|ILI9486/9488 3.5\" SPI TFT 320x480"
@@ -212,9 +213,14 @@ set_unit_display() {
     cp "$RAGNAR_UNIT" "${RAGNAR_UNIT}.bak"
     sed -i 's#headlessRagnar\.py#Ragnar.py#' "$RAGNAR_UNIT"
     sed -i '/^Environment=RAGNAR_HEADLESS=1/d' "$RAGNAR_UNIT"
-    if ! grep -q 'wipe_epd\.py' "$RAGNAR_UNIT"; then
+    if [ "$SELECTED" = "epd7in3e" ]; then
+        # The PhotoPainter's colour panel is refreshed in full every time:
+        # no wipe on start (it would only add a 12 s white flash).
+        sed -i '/wipe_epd\.py/d' "$RAGNAR_UNIT"
+    elif ! grep -q 'wipe_epd\.py' "$RAGNAR_UNIT"; then
         sed -i "/^ExecStart=/i ExecStartPre=-/usr/bin/python3 -OO $ragnar_PATH/wipe_epd.py" "$RAGNAR_UNIT"
     fi
+    set_unit_stop display
     ok "ragnar.service -> Ragnar.py (display mode)"
 }
 
@@ -224,7 +230,38 @@ set_unit_headless() {
     sed -i 's#^\(ExecStart=.*/\)Ragnar\.py#\1headlessRagnar.py#' "$RAGNAR_UNIT"
     grep -q '^Environment=RAGNAR_HEADLESS=1' "$RAGNAR_UNIT" \
         || sed -i '/^ExecStart=/i Environment=RAGNAR_HEADLESS=1' "$RAGNAR_UNIT"
+    set_unit_stop headless
     ok "ragnar.service -> headlessRagnar.py (headless mode)"
+}
+
+# How Ragnar stops. A PhotoPainter refresh takes ~12 s (longer in the cold)
+# and has to end with the panel asleep, so on the PhotoPainter Ragnar gets
+# 30 s to stop and the panel's supply is switched off once it has, however it
+# stopped. Every other screen keeps the installer's 5 s, except right after
+# leaving the PhotoPainter: the Ragnar that stops next still drives the panel.
+# Headless on the same board keeps the power-off (the panel is still there).
+set_unit_stop() {
+    local mode="${1:-display}" had_power_off=0 timeout=5 power_off=0
+    grep -q 'photopainter_display\.py --power-off' "$RAGNAR_UNIT" && had_power_off=1
+    sed -i '/photopainter_display\.py --power-off/d' "$RAGNAR_UNIT"
+    if [ "$mode" = "display" ] && [ "$SELECTED" = "epd7in3e" ]; then
+        timeout=30; power_off=1
+    elif [ "$had_power_off" = "1" ]; then
+        timeout=30
+        [ "$mode" = "headless" ] && power_off=1
+    fi
+    if [ "$timeout" = "30" ]; then
+        if grep -q '^TimeoutStopSec=' "$RAGNAR_UNIT"; then
+            sed -i 's/^TimeoutStopSec=.*/TimeoutStopSec=30/' "$RAGNAR_UNIT"
+        else
+            sed -i '/^ExecStart=/a TimeoutStopSec=30' "$RAGNAR_UNIT"
+        fi
+    else
+        sed -i 's/^TimeoutStopSec=30$/TimeoutStopSec=5/' "$RAGNAR_UNIT"
+    fi
+    if [ "$power_off" = "1" ]; then
+        sed -i "/^ExecStart=/a ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 $ragnar_PATH/photopainter_display.py --power-off" "$RAGNAR_UNIT"
+    fi
 }
 
 add_groups() {
@@ -254,6 +291,8 @@ else
     info "Setting up screen: $SELECTED"
     case "$SELECTED" in
         ssd1306|lcd1602) enable_interface i2c ;;
+        # PhotoPainter: SPI for the panel, I2C for its battery monitor
+        epd7in3e)        enable_interface spi; enable_interface i2c ;;
         *)               enable_interface spi ;;
     esac
     install_deps "$SELECTED"
@@ -286,6 +325,12 @@ fi
 if [ "$SELECTED" = "st7789v2" ]; then
     bash "$ragnar_PATH/scripts/cardputer_takeover.sh" apply
     warn "Reboot to take the kernel console off the CardputerZero LCD."
+fi
+
+if [ "$SELECTED" = "epd7in3e" ]; then
+    echo ""
+    echo -e "${CYAN}PhotoPainter keys:${NC} KEY1 = refresh the screen now,"
+    echo "  KEY2 = next screen (hold = dashboard). See docs/PHOTOPAINTER.md."
 fi
 
 if [ "$SELECTED" = "st7735s" ]; then

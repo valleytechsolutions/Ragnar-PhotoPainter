@@ -293,6 +293,34 @@ const configMetadata = {
         label: "HackerGadgets HAT: Low-Battery Threshold (%)",
         description: "Battery percentage that triggers the clean shutdown above (3-50, default 10)."
     },
+    photopainter_refresh_interval: {
+        label: "Refresh Interval (s)",
+        description: "How often the PhotoPainter's colour e-paper may refresh for ordinary changes (status, counters, Ragnar's remarks). Every refresh redraws the whole panel, which takes about 12 seconds. Default 300 (5 minutes), never below 180. Applies at once."
+    },
+    photopainter_min_refresh_gap: {
+        label: "Minimum Gap for Important Changes (s)",
+        description: "New credentials, vulnerabilities or zombies, Wi-Fi lost or back, low battery, and wardriving or network diagnostics starting refresh the panel as soon as this long has passed since the last refresh. Default 180, never below 180: Waveshare recommends at least 180 seconds between refreshes."
+    },
+    photopainter_max_refresh_age: {
+        label: "Refresh At Least Every (s)",
+        description: "Redraw the panel at least this often even when nothing changed, so the clock and battery stay current. Default 21600 (6 hours), at most 86400: Waveshare recommends a refresh at least once a day, so one happens every 24 hours even in quiet hours."
+    },
+    photopainter_quiet_hours: {
+        label: "Quiet Hours",
+        description: "A time window on the 24-hour clock, such as 23:00-07:00, with no automatic refreshes. The keys still work, and a panel that has not refreshed for 24 hours is refreshed anyway, as Waveshare recommends. Leave empty for none."
+    },
+    photopainter_keys_enabled: {
+        label: "Board Keys",
+        description: "KEY1 refreshes the screen now. KEY2 shows the next screen (Dashboard, Network, System); hold it to go back to the dashboard."
+    },
+    photopainter_key1_gpio: {
+        label: "KEY1 GPIO (BCM)",
+        description: "BCM pin number of KEY1. Default 5. -1 turns the key off."
+    },
+    photopainter_key2_gpio: {
+        label: "KEY2 GPIO (BCM)",
+        description: "BCM pin number of KEY2. Default 6. -1 turns the key off."
+    },
     ups_hat_monitor: {
         label: "Waveshare UPS HAT Battery",
         description: "Auto-detect a Waveshare UPS HAT on I2C (UPS HAT (C) for the Pi Zero at 0x43, UPS HAT / (B) at 0x42) and show its battery percentage on the display header and the System tab. Read-only; does nothing when no HAT is fitted. Needs I2C enabled and a restart to take effect."
@@ -643,6 +671,7 @@ function epdTypeToSizeKey(epd_type) {
     if (epd_type.startsWith('epd2in9')) return '2in9';
     if (epd_type.startsWith('epd3in7')) return '3in7';
     if (epd_type.startsWith('epd4in26')) return '4in26';
+    if (epd_type === 'epd7in3e') return '7in3_photopainter';
     if (epd_type === 'ili9486' || epd_type === 'ili9488') return '3in5_tft';
     if (epd_type === 'gc9a01') return '1in28_tft';
     if (epd_type === 'st7735s') return '1in44_lcd';
@@ -657,6 +686,7 @@ const displaySelectOptions = {
     epd_type: [
         { value: 'headless', label: 'Headless — no screen (web UI only)' },
         { value: 'auto', label: 'Auto-detect' },
+        { value: '7in3_photopainter', label: '7.3" Waveshare PhotoPainter colour e-Paper (800x480)' },
         { value: '2in13', label: '2.13" e-Paper (122x250)' },
         { value: '2in7', label: '2.7" e-Paper (176x264)' },
         { value: '2in9', label: '2.9" e-Paper (128x296)' },
@@ -26408,7 +26438,9 @@ function displayConfigForm(config) {
         'General': ['manual_mode', 'debug_mode', 'scan_vuln_running', 'scan_vuln_no_ports', 'distro_cve_enrichment', 'enable_attacks', 'blacklistcheck'],
         'Network': ['network_max_failed_pings'],
         'Timing': ['startup_delay', 'web_delay', 'screen_delay', 'scan_interval'],
-        'Display': ['epd_type', 'screen_reversed', 'spi_clock_mhz', 'gc9a01_mascot_color', 'ssd1306_i2c_address', 'lcd1602_i2c_address', 'max7219_spi_port', 'max7219_spi_device', 'max7219_block_orientation', 'display_brightness', 'ups_hat_monitor', 'hg_hat_monitor', 'hg_hat_lowbatt_shutdown', 'hg_hat_lowbatt_percent']
+        'Display': ['epd_type', 'screen_reversed', 'spi_clock_mhz', 'gc9a01_mascot_color', 'ssd1306_i2c_address', 'lcd1602_i2c_address', 'max7219_spi_port', 'max7219_spi_device', 'max7219_block_orientation', 'display_brightness', 'ups_hat_monitor', 'hg_hat_monitor', 'hg_hat_lowbatt_shutdown', 'hg_hat_lowbatt_percent'],
+        // Shown only while the PhotoPainter is the selected display (see syncDisplayRows)
+        'PhotoPainter': ['photopainter_refresh_interval', 'photopainter_min_refresh_gap', 'photopainter_max_refresh_age', 'photopainter_quiet_hours', 'photopainter_keys_enabled', 'photopainter_key1_gpio', 'photopainter_key2_gpio']
     };
     
     const knownBooleans = ['manual_mode', 'debug_mode', 'scan_vuln_running', 'scan_vuln_no_ports', 'distro_cve_enrichment', 'enable_attacks', 'blacklistcheck', 'ups_hat_monitor', 'hg_hat_monitor', 'hg_hat_lowbatt_shutdown', 'wardriving_enabled', 'wardriving_display', 'wardriving_auto_export', 'wardriving_wigle_include_zigbee'];
@@ -26434,7 +26466,7 @@ function displayConfigForm(config) {
 
     for (const [sectionName, keys] of Object.entries(sections)) {
         html += `
-            <div class="bg-slate-800 bg-opacity-50 rounded-lg p-4">
+            <div class="bg-slate-800 bg-opacity-50 rounded-lg p-4" data-config-section="${sectionName}">
                 <h3 class="text-lg font-bold mb-4 text-Ragnar-400">${sectionName}</h3>
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         `;
@@ -26587,6 +26619,18 @@ function displayConfigForm(config) {
                             <p class="text-xs text-gray-500">Brightness 0–15. Applies to MAX7219, SSD1306, GC9A01. Default: 8.</p>
                         </div>
                     `;
+                } else if (key === 'photopainter_quiet_hours') {
+                    html += `
+                        <div class="space-y-2">
+                            <label class="flex items-center gap-2 text-sm text-gray-400">
+                                ${label}
+                                <span class="info-icon" tabindex="0" role="button" aria-label="${description}" data-tooltip="${description}">ⓘ</span>
+                            </label>
+                            <input type="text" name="${key}" value="${escapeAttr(String(value ?? ''))}"
+                                   class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-sm font-mono"
+                                   placeholder="23:00-07:00" autocomplete="off" spellcheck="false">
+                        </div>
+                    `;
                 } else if (key === 'spi_clock_mhz') {
                     const clockMhz = (value !== undefined && value !== null) ? value : 2;
                     html += `
@@ -26650,7 +26694,9 @@ function displayConfigForm(config) {
         const isSt7735s = val === '1in44_lcd';
         const isIliTft = val === '3in5_tft';
         const isLcd1602 = val === 'lcd1602';
-        const isEpaper = !isMax7219 && !isSsd1306 && !isGc9a01 && !isSt7735s && !isIliTft && !isLcd1602;
+        const isPhotoPainter = val === '7in3_photopainter';
+        // The PhotoPainter's driver runs SPI at Waveshare's 4 MHz; the clock setting does not apply.
+        const isEpaper = !isMax7219 && !isSsd1306 && !isGc9a01 && !isSt7735s && !isIliTft && !isLcd1602 && !isPhotoPainter;
         if (colorRow) colorRow.style.display = isGc9a01 ? '' : 'none';
         if (addrRow) addrRow.style.display = isSsd1306 ? '' : 'none';
         if (lcdAddrRow) lcdAddrRow.style.display = isLcd1602 ? '' : 'none';
@@ -26659,6 +26705,8 @@ function displayConfigForm(config) {
         if (max7219BlockRow) max7219BlockRow.style.display = isMax7219 ? '' : 'none';
         if (brightnessRow) brightnessRow.style.display = (isMax7219 || isSsd1306 || isGc9a01) ? '' : 'none';
         if (spiClockRow) spiClockRow.style.display = isEpaper ? '' : 'none';
+        const photoPainterSection = container.querySelector('[data-config-section="PhotoPainter"]');
+        if (photoPainterSection) photoPainterSection.style.display = isPhotoPainter ? '' : 'none';
     }
     if (epdSelect) {
         epdSelect.addEventListener('change', syncDisplayRows);
@@ -26809,7 +26857,13 @@ async function saveConfig(form) {
         
     } catch (error) {
         console.error('Config save error:', error);
-        addConsoleMessage('Failed to save configuration', 'error');
+        // A setting the server refused says why (for example quiet hours it
+        // cannot read); show that instead of a bare failure.
+        const reason = error && error.status === 400 && error.message ? error.message : '';
+        addConsoleMessage(reason ? `Failed to save configuration: ${reason}` : 'Failed to save configuration', 'error');
+        if (reason) {
+            showNotification(reason, 'error');
+        }
     }
 }
 

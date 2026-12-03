@@ -45,8 +45,9 @@ The fastest way to install ragnar is using the automatic installation script :
 
 ```bash
 # Download and run the installer
-wget https://raw.githubusercontent.com/PierreGode/Ragnar/main/install_ragnar.sh
+wget https://raw.githubusercontent.com/valleytechsolutions/Ragnar-PhotoPainter/main/install_ragnar.sh
 sudo chmod +x install_ragnar.sh && sudo ./install_ragnar.sh
+# On the Waveshare RPi Zero PhotoPainter choose 8, see PHOTOPAINTER.md.
 # Choose the choice 1 for automatic installation. It may take a while as a lot of packages and modules will be installed. You must reboot at the end.
 ```
 
@@ -137,11 +138,12 @@ without reinstalling. The choice is written to `config/shared_config.json`, whic
 is gitignored — it survives both reboots and `update_ragnar.sh`, so the screen
 you select stays selected.
 
-All 18 profiles are offered in both places:
+All 19 profiles are offered in both places:
 
 | Type | Screens |
 |---|---|
 | e-Paper | `epd2in13`, `_V2`, `_V3`, `_V4`, `epd2in13b_V4`, `epd2in7`, `epd2in7_V2`, `epd2in9_V2`, `epd3in7`, `epd4in26` |
+| Colour e-Paper | `epd7in3e` (7.3" Waveshare RPi Zero PhotoPainter, see [PHOTOPAINTER.md](PHOTOPAINTER.md)) |
 | TFT | `gc9a01` (1.28" round), `st7735s` (1.44" HAT + joystick), `st7789v2` (1.9" M5Stack CardputerZero), `whisplay` (1.69" PiSugar) |
 | OLED | `ssd1306` (0.96") |
 | Character LCD | `lcd1602` (16×2 I2C) |
@@ -181,6 +183,29 @@ had to be enabled it offers a reboot, otherwise it restarts Ragnar.
 `sudo ./installhead.sh headless` reverses it (back to web-only). Do **not** use
 it on boards with a built-in DPI/HDMI panel (see above) — those must stay
 headless.
+
+#### Waveshare RPi Zero PhotoPainter
+
+> Full guide: [docs/PHOTOPAINTER.md](PHOTOPAINTER.md) — screens, keys, refresh
+> rules, battery, panel care and troubleshooting.
+
+The [Waveshare RPi Zero PhotoPainter](https://www.waveshare.com/rpi-zero-photopainter-acce.htm)
+is a Pi Zero 2 W board with a 7.3" six-colour e-Paper panel (800×480) and two keys.
+Pick **option 8** in the installer (`Waveshare RPi Zero PhotoPainter`), or set
+`RAGNAR_PROFILE=photopainter` for an unattended install. That runs a normal Pi
+install pinned to the panel's driver (`epd7in3e`). On a headless install of this
+fork, `sudo ./installhead.sh epd7in3e` adds it. The panel is not auto-detected.
+
+For the PhotoPainter, `installhead.sh` (and the installer) set the unit up a
+little differently from other screens: SPI **and** I2C are enabled (I2C for the
+board's battery monitor), there is no `wipe_epd.py` pre-start (every refresh of
+this panel is a full one anyway), `TimeoutStopSec` is 30 s instead of 5 so a
+refresh under way can finish when Ragnar stops, and an
+`ExecStopPost=… photopainter_display.py --power-off` switches the panel's supply
+off once Ragnar has stopped. Picking `headless` on the same board keeps both;
+picking another screen removes that line but keeps the 30 s, so the
+PhotoPainter Ragnar that stops next can finish; the next display change after
+that puts the 5 s back.
 
 #### M5Stack CardputerZero
 

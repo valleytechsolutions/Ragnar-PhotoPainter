@@ -219,7 +219,9 @@ class Display:
                 self.epd_helper = _NullEPDHelper()
             # MAX7219, LCD1602 and other non-EPD displays set epd_helper to None;
             # skip EPD-specific init — their _run_* method handles setup.
-            if self.epd_helper is not None:
+            # The PhotoPainter panel has no partial mode: its loop
+            # (photopainter_display.py) wakes it only to refresh it.
+            if self.epd_helper is not None and self.config.get("epd_type") != "epd7in3e":
                 self.epd_helper.init_partial_update()
             logger.info("Display initialization complete.")
         except Exception as e:
@@ -267,6 +269,10 @@ class Display:
                 self.button_listener.start()
             except Exception as e:
                 logger.warning(f"CardputerZero keyboard listener unavailable: {e}")
+        elif self.config.get("epd_type") == "epd7in3e":
+            # PhotoPainter: its two keys (GPIO 5/6, where the 2.7" HAT has KEY1
+            # and KEY2) are read by photopainter_display.py itself.
+            pass
         elif self.is_wide and EPDButtonListener is not None:
             self.button_listener = EPDButtonListener(shared_data)
             self.button_listener.start()
@@ -5117,6 +5123,14 @@ class Display:
 
         if self.config.get("epd_type") in ("max7219_4panel", "max7219_8panel"):
             self._run_max7219()
+            return
+
+        if self.config.get("epd_type") == "epd7in3e":
+            # Waveshare RPi Zero PhotoPainter: a six-colour panel whose every
+            # update is a ~12 s full refresh, so it gets its own screens and
+            # refresh policy instead of this loop (photopainter_display.py).
+            from photopainter_display import run_on
+            run_on(self)
             return
 
         # Wait for deferred initialization (fonts, images) to finish

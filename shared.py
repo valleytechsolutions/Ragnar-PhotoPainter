@@ -128,7 +128,10 @@ DESIGN_REF_HEIGHT = 250  # All layout coordinates are designed for this height
 # Panels soldered to the board. A failed init means the panel isn't ready, never
 # that a different one is fitted, so auto-detect must not replace them: it would
 # save an e-paper driver (they "succeed" with nothing attached) over the config.
-BUILT_IN_PANELS = {"st7789v2"}
+# The PhotoPainter's panel is built in too. The generic drivers auto-detect
+# tries never switch on its supply (BCM 27), so against it one of them would
+# "succeed" with nothing powered, or wait on BUSY with no timeout.
+BUILT_IN_PANELS = {"st7789v2", "epd7in3e"}
 
 # Map web UI size keys to default driver names
 SIZE_KEY_TO_DEFAULT_DRIVER = {
@@ -144,6 +147,7 @@ SIZE_KEY_TO_DEFAULT_DRIVER = {
     "1in69_tft": "whisplay",
     "0in96_oled": "ssd1306",
     "1602_lcd": "lcd1602",
+    "7in3_photopainter": "epd7in3e",
 }
 
 def resolve_epd_type(size_key, current_epd_type=None):
@@ -213,6 +217,11 @@ DISPLAY_PROFILES = {
     # MAX7219 LED matrix displays
     "max7219_4panel": {"ref_width": 32,  "ref_height": 8, "default_flip": False},
     "max7219_8panel": {"ref_width": 64,  "ref_height": 8, "default_flip": False},
+    # Waveshare RPi Zero PhotoPainter: 7.3" e-Paper (E), six colours, 800x480.
+    # photopainter_display.py draws its own screens at the panel's native size,
+    # so the reference is the panel itself (scale 1.0: the character frames load
+    # unscaled and the loop does its own high-quality resize).
+    "epd7in3e":    {"ref_width": 800, "ref_height": 480, "default_flip": False},
 }
 
 
@@ -705,6 +714,15 @@ class SharedData:
             "max7219_spi_port":         0,
             "max7219_spi_device":        0,
             "max7219_block_orientation": -90,
+            # Waveshare RPi Zero PhotoPainter (epd7in3e) - see docs/PHOTOPAINTER.md
+            "photopainter_refresh_interval": 300,  # s: refresh at most this often for ordinary changes
+            "photopainter_min_refresh_gap": 180,  # s: important changes (new creds/vulns, Wi-Fi loss) wait only this long; floor 180 (Waveshare)
+            "photopainter_max_refresh_age": 21600,  # s: refresh at least this often, even with nothing new; at most 86400
+            "photopainter_quiet_hours": "",  # e.g. "23:00-07:00": no automatic refreshes in this window (keys and the daily refresh still work)
+            "photopainter_keys_enabled": True,  # KEY1 refresh now, KEY2 next screen (hold: dashboard)
+            "photopainter_key1_gpio": 5,  # BCM pin of KEY1, -1 = off
+            "photopainter_key2_gpio": 6,  # BCM pin of KEY2, -1 = off
+            "photopainter_keys_pull_up": True,  # keys pull the pin to ground when pressed
             
             
             "__title_lists__": "List Settings",
@@ -1311,6 +1329,16 @@ class SharedData:
             except Exception as ve:
                 logger.warning(f"EPD driver '{epd_type}' buffer validation failed: {ve}, trying auto-detect...")
                 raise  # Fall through to the auto-detect fallback below
+
+            if epd_type == "epd7in3e":
+                # The PhotoPainter's panel must not stay powered up between
+                # refreshes (Waveshare's manual), and its first refresh comes
+                # only once Ragnar has warmed up: deep sleep, supply off, now.
+                # photopainter_display.py wakes it for each refresh.
+                try:
+                    self.epd_helper.epd.sleep()
+                except Exception as exc:
+                    logger.warning(f"PhotoPainter panel did not go to sleep after its start-up check: {exc}")
 
             logger.info(f"EPD {self.config['epd_type']} initialized with size: {self.width}x{self.height}")
         except Exception as e:
