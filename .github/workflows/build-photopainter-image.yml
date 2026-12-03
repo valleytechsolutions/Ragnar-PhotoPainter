@@ -70,6 +70,7 @@ jobs:
         run: |
           sudo --preserve-env=REF OUT="$PWD/out" WORK="$RUNNER_TEMP/work" \
             bash scripts/build_photopainter_image.sh
+          sudo chown -R "$(id -u):$(id -g)" out    # the later steps write next to the image
 
       - name: Report
         if: always()
