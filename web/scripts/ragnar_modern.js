@@ -307,7 +307,7 @@ const configMetadata = {
     },
     photopainter_quiet_hours: {
         label: "Quiet Hours",
-        description: "A time window such as 23:00-07:00 with no automatic refreshes. The keys still work, and a panel that has not refreshed for 24 hours is refreshed anyway, as Waveshare recommends. Leave empty for none."
+        description: "A time window on the 24-hour clock, such as 23:00-07:00, with no automatic refreshes. The keys still work, and a panel that has not refreshed for 24 hours is refreshed anyway, as Waveshare recommends. Leave empty for none."
     },
     photopainter_keys_enabled: {
         label: "Board Keys",
@@ -26626,9 +26626,9 @@ function displayConfigForm(config) {
                                 ${label}
                                 <span class="info-icon" tabindex="0" role="button" aria-label="${description}" data-tooltip="${description}">ⓘ</span>
                             </label>
-                            <input type="text" name="${key}" value="${escapeHtml(String(value ?? ''))}"
+                            <input type="text" name="${key}" value="${escapeAttr(String(value ?? ''))}"
                                    class="w-full bg-gray-800 border border-gray-600 rounded px-3 py-2 text-sm font-mono"
-                                   placeholder="23:00-07:00">
+                                   placeholder="23:00-07:00" autocomplete="off" spellcheck="false">
                         </div>
                     `;
                 } else if (key === 'spi_clock_mhz') {
@@ -26857,7 +26857,13 @@ async function saveConfig(form) {
         
     } catch (error) {
         console.error('Config save error:', error);
-        addConsoleMessage('Failed to save configuration', 'error');
+        // A setting the server refused says why (for example quiet hours it
+        // cannot read); show that instead of a bare failure.
+        const reason = error && error.status === 400 && error.message ? error.message : '';
+        addConsoleMessage(reason ? `Failed to save configuration: ${reason}` : 'Failed to save configuration', 'error');
+        if (reason) {
+            showNotification(reason, 'error');
+        }
     }
 }
 

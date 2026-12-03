@@ -358,6 +358,11 @@ def handle_exit(sig, frame, display_thread, ragnar_thread, web_thread):
     """Handles the termination of the main, display, and web threads."""
     logger.info("Received exit signal, initiating clean shutdown...")
 
+    # The PhotoPainter's refresh takes ~12 s: stop it starting one while the
+    # rest of Ragnar shuts down (photopainter_display.py)
+    if (getattr(shared_data, 'config', None) or {}).get('epd_type') == 'epd7in3e':
+        shared_data.display_should_exit = True
+
     # Stop Ragnar instance first
     if hasattr(shared_data, 'ragnar_instance') and shared_data.ragnar_instance:
         shared_data.ragnar_instance.stop()

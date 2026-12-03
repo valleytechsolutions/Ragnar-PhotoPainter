@@ -1400,8 +1400,29 @@ setup_ragnar() {
         clean_exit 1
     }
 
+    # The PhotoPainter needs this fork's own files. An existing install is
+    # reused as it is (and a tarball install is only topped up with missing
+    # files below), so upstream Ragnar, or anything else without them, would
+    # drive the panel with upstream's once-a-second loop. Checked on the tree
+    # as found, before anything below changes it.
+    photopainter_guard() {
+        local dir="$1"
+        if [ "${EPD_VERSION:-}" = "epd7in3e" ] \
+           && { [ ! -f "$dir/photopainter_display.py" ] || [ ! -f "$dir/resources/waveshare_epd/epd7in3e.py" ]; }; then
+            log "ERROR" "/home/$ragnar_USER/Ragnar has no PhotoPainter support (it is not this fork)"
+            echo -e "${RED}/home/$ragnar_USER/Ragnar is a Ragnar install without PhotoPainter support.${NC}"
+            echo "Move it aside (your old install and its data/ folder stay in Ragnar.old)"
+            echo "and run this installer again:"
+            echo "  sudo systemctl stop ragnar"
+            echo "  sudo mv /home/$ragnar_USER/Ragnar /home/$ragnar_USER/Ragnar.old"
+            echo "Details: ${RAGNAR_REPO_URL%.git}/blob/main/docs/PHOTOPAINTER.md"
+            clean_exit 1
+        fi
+    }
+
     # Check for existing ragnar directory with a valid git clone
     if [ -d "Ragnar/.git" ] || [ -d "Ragnar/actions" ]; then
+        photopainter_guard Ragnar
         log "INFO" "Using existing ragnar directory"
         echo -e "${GREEN}Using existing ragnar directory${NC}"
         # A tree with actions/ but no .git is a tarball install (what this
@@ -1451,6 +1472,9 @@ setup_ragnar() {
     fi
 
     cd Ragnar
+
+    # Checked again on the tree as it now is (a fresh clone of the wrong thing).
+    photopainter_guard .
 
     # Update the default display type in shared.py with the detected/selected version
     log "INFO" "Updating display default configuration in shared.py..."
@@ -1905,7 +1929,17 @@ setup_services() {
     if [ "$HEADLESS_MODE" != true ] && [ "${EPD_VERSION:-}" != "epd7in3e" ]; then
         wipe_exec="yes"
     fi
-    
+    # A PhotoPainter refresh takes ~12 s (longer in the cold) and has to end
+    # with the panel asleep: Ragnar gets 30 s to stop so one under way can
+    # finish, and the panel's supply is switched off once Ragnar has stopped,
+    # however it stopped.
+    local stop_timeout=5
+    local stop_post=""
+    if [ "$HEADLESS_MODE" != true ] && [ "${EPD_VERSION:-}" = "epd7in3e" ]; then
+        stop_timeout=30
+        stop_post="ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 /home/ragnar/Ragnar/photopainter_display.py --power-off"
+    fi
+
     # Create kill_port_8000.sh script
     cat > $ragnar_PATH/kill_port_8000.sh << 'EOF'
 #!/bin/bash
@@ -1980,8 +2014,9 @@ StandardError=inherit
 Restart=always
 RestartSec=3
 User=root
-TimeoutStopSec=5
+TimeoutStopSec=${stop_timeout}
 KillMode=mixed
+${stop_post}
 
 # Check open files and restart if it reached the limit (ulimit -n buffer of 10000)
 # ExecStartPost=/bin/bash -c 'FILE_LIMIT=\$(ulimit -n); THRESHOLD=\$(( FILE_LIMIT - 10000 )); while :; do TOTAL_OPEN_FILES=\$(lsof -w 2>/dev/null | wc -l); if [ "\$TOTAL_OPEN_FILES" -ge "\$THRESHOLD" ]; then echo "File descriptor threshold reached: \$TOTAL_OPEN_FILES (threshold: \$THRESHOLD). Restarting service."; systemctl restart ragnar.service; exit 0; fi; sleep 10; done &'
@@ -2842,7 +2877,8 @@ main() {
             EPD_VERSION="epd7in3e"
             echo -e "\n${GREEN}✓ Waveshare RPi Zero PhotoPainter: 7.3\" e-Paper (E), six colours, 800x480${NC}"
             echo -e "${CYAN}  KEY1 refreshes the screen; KEY2 shows the next screen (hold it for the dashboard).${NC}"
-            echo -e "${CYAN}  The panel refreshes at most every 5 minutes. See docs/PHOTOPAINTER.md to change that.${NC}"
+            echo -e "${CYAN}  The panel redraws when what it shows changes: after 5 minutes for ordinary changes,${NC}"
+            echo -e "${CYAN}  3 for important ones (new credentials, Wi-Fi lost, ...). See docs/PHOTOPAINTER.md.${NC}"
             log "INFO" "Display selected: epd7in3e (Waveshare RPi Zero PhotoPainter)"
 
         # ── TFT LCD display path ──────────────────────────────────────────────
@@ -3273,7 +3309,11 @@ except:
     echo "   - DNS Servers: 8.8.8.8, 8.8.4.4"
     echo "2. Web interface will be available at: http://[device-ip]:8000"
     if [ "$SERVER_INSTALL" != true ]; then
-        echo "3. Make sure your e-Paper HAT (2.13-inch) is properly connected"
+        if [ "${EPD_VERSION:-}" = "epd7in3e" ]; then
+            echo "3. The PhotoPainter shows Ragnar a minute or two after it starts; KEY1 refreshes it"
+        else
+            echo "3. Make sure your e-Paper HAT (2.13-inch) is properly connected"
+        fi
     fi
     echo -e "\n${BLUE}To update ragnar in the future:${NC}"
     echo "   cd /home/ragnar/Ragnar"

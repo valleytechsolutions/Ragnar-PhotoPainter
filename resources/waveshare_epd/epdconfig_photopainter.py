@@ -11,7 +11,7 @@ Why this is not resources/waveshare_epd/epdconfig.py
   epdconfig.py drives BCM 18, so with it the panel never powers up and BUSY
   never releases.
 * Nothing is touched at import time. epdconfig.py builds its GPIO objects
-  while being imported; here pins are claimed in module_init() and released in
+  while being imported; here pins are claimed in module_init() and closed in
   module_exit(cleanup=True). Importing the driver is therefore safe anywhere
   (Ragnar imports it to validate the configured display, the tests import it
   on machines with no GPIO at all).
@@ -38,7 +38,9 @@ frame is decoded back to an RGB picture and kept in ``frames``; with
 ``PHOTOPAINTER_MOCK_DIR=/some/dir`` it is also written there as
 ``frame_0001.png``, ``frame_0002.png``, ... so a run without hardware can be
 reviewed frame by frame. ``PHOTOPAINTER_MOCK_BUSY_MS`` (default 0) makes the
-mock's refresh take that long, to exercise the busy-wait paths.
+mock's refresh take that long (power on and off then take up to 0.2 s), to
+exercise the busy-wait paths; 12000 is about the real panel. The mock keeps
+only its last 32 frames in memory, so Ragnar can run on it for days.
 """
 
 import logging
@@ -60,6 +62,9 @@ SPI_HZ = 4_000_000          # what Waveshare's PhotoPainter demo uses
 SPI_MODE = 0b00
 
 MOCK_ENV_VARS = ("RAGNAR_EPD_MOCK", "PHOTOPAINTER_MOCK")
+MOCK_KEEP_FRAMES = 32       # frames the mock keeps in memory (out_dir gets them all)
+MOCK_KEEP_COMMANDS = 4096   # command bytes the mock keeps in memory
+MOCK_POWER_BUSY_MS = 200    # how long the mock's power on / power off stay busy
 
 # Panel colour codes (4 bits per pixel) and the RGB each one stands for, used
 # by the mock to turn a frame buffer back into a picture.
@@ -181,7 +186,10 @@ class PhotoPainterPi:
     def module_exit(self, cleanup=False):
         """Close SPI and switch the panel's supply off (RST/DC/PWR low).
 
-        cleanup=True also releases the GPIOs so another process may use them.
+        cleanup=True also closes the GPIO devices, as Waveshare's epdconfig
+        does. With gpiozero's lgpio pin factory the lines then become inputs
+        (PWR is left to the board's own pull) but stay claimed by this process
+        until it exits.
         """
         with self._lock:
             spi, self._spi = self._spi, None
@@ -221,8 +229,9 @@ class MockPhotoPainter:
             except ValueError:
                 busy_ms = 0
         self.busy_ms = max(0, busy_ms)
-        self.frames = []            # decoded RGB PIL images, in the order shown
-        self.commands = []          # every command byte sent
+        self.frames = []            # the last MOCK_KEEP_FRAMES decoded RGB images shown
+        self.frames_shown = 0       # all frames shown (numbers the files in out_dir)
+        self.commands = []          # the last MOCK_KEEP_COMMANDS command bytes sent
         self.powered = False
         self.spi_open = False
         self.refreshes = 0
@@ -270,14 +279,20 @@ class MockPhotoPainter:
 
     def _command(self, cmd):
         self.commands.append(cmd)
+        if len(self.commands) > MOCK_KEEP_COMMANDS:
+            del self.commands[:-MOCK_KEEP_COMMANDS]
         self._last_command = cmd
         self._data = bytearray()
         if cmd == 0x10:
             self._frame = self._data
         elif cmd == 0x12:
             self._show()
-        if self.busy_ms and cmd in (0x04, 0x12, 0x02):
-            self._busy_until = time.monotonic() + self.busy_ms / 1000.0
+        if self.busy_ms:
+            # busy_ms is how long a refresh takes; power on/off take a moment
+            busy = {0x12: self.busy_ms, 0x04: min(self.busy_ms, MOCK_POWER_BUSY_MS),
+                    0x02: min(self.busy_ms, MOCK_POWER_BUSY_MS)}.get(cmd, 0)
+            if busy:
+                self._busy_until = time.monotonic() + busy / 1000.0
 
     def _show(self):
         self.refreshes += 1
@@ -290,10 +305,13 @@ class MockPhotoPainter:
                            len(frame), self.WIDTH * self.HEIGHT // 2)
             return
         self.frames.append(img)
+        self.frames_shown += 1
+        if len(self.frames) > MOCK_KEEP_FRAMES:      # bounded: Ragnar may run on the mock for days
+            del self.frames[:-MOCK_KEEP_FRAMES]
         if self.out_dir:
             try:
                 os.makedirs(self.out_dir, exist_ok=True)
-                img.save(os.path.join(self.out_dir, f"frame_{len(self.frames):04d}.png"))
+                img.save(os.path.join(self.out_dir, f"frame_{self.frames_shown:04d}.png"))
             except Exception as exc:  # pragma: no cover - disk problems only
                 logger.warning("mock PhotoPainter: could not save frame: %s", exc)
 
@@ -362,3 +380,39 @@ def set_backend(backend):
     with _backend_lock:
         previous, _backend = _backend, backend
         return previous
+
+
+def power_off_panel():
+    """Switch the panel's supply off from a process that has not used it:
+    claim RST, DC and PWR as outputs, low, then let them go, as Waveshare's
+    module_exit does. ragnar.service runs this after Ragnar stops
+    (photopainter_display.py --power-off), so the panel is not left powered
+    even if Ragnar was killed in the middle of a refresh. Returns False with
+    the mock, which has no supply to switch. Raises if the pins are in use."""
+    backend = get_backend()
+    if backend.is_mock:
+        backend.module_exit(cleanup=True)
+        return False
+    with backend._lock:
+        backend._claim_pins()        # gpiozero LEDs start low: supply off, panel in reset
+    backend.module_exit(cleanup=True)
+    _pull_down_pwr()
+    return True
+
+
+def _pull_down_pwr():
+    """Releasing a pin leaves it an input with no pull, so the supply's
+    enable line would float. Give PWR its power-on state instead, an input
+    with the pull-down on, which holds the supply off with no process
+    holding the pin. Uses Raspberry Pi OS's pinctrl (raspi-utils); without
+    it the pin is left as released, as Waveshare's own code leaves it."""
+    import shutil
+    import subprocess
+    tool = shutil.which("pinctrl")
+    if not tool:
+        return False
+    try:
+        return subprocess.run([tool, "set", str(PWR_PIN), "ip", "pd"], timeout=5,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except Exception:
+        return False

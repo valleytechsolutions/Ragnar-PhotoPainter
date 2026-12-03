@@ -220,6 +220,7 @@ set_unit_display() {
     elif ! grep -q 'wipe_epd\.py' "$RAGNAR_UNIT"; then
         sed -i "/^ExecStart=/i ExecStartPre=-/usr/bin/python3 -OO $ragnar_PATH/wipe_epd.py" "$RAGNAR_UNIT"
     fi
+    set_unit_stop display
     ok "ragnar.service -> Ragnar.py (display mode)"
 }
 
@@ -229,7 +230,38 @@ set_unit_headless() {
     sed -i 's#^\(ExecStart=.*/\)Ragnar\.py#\1headlessRagnar.py#' "$RAGNAR_UNIT"
     grep -q '^Environment=RAGNAR_HEADLESS=1' "$RAGNAR_UNIT" \
         || sed -i '/^ExecStart=/i Environment=RAGNAR_HEADLESS=1' "$RAGNAR_UNIT"
+    set_unit_stop headless
     ok "ragnar.service -> headlessRagnar.py (headless mode)"
+}
+
+# How Ragnar stops. A PhotoPainter refresh takes ~12 s (longer in the cold)
+# and has to end with the panel asleep, so on the PhotoPainter Ragnar gets
+# 30 s to stop and the panel's supply is switched off once it has, however it
+# stopped. Every other screen keeps the installer's 5 s, except right after
+# leaving the PhotoPainter: the Ragnar that stops next still drives the panel.
+# Headless on the same board keeps the power-off (the panel is still there).
+set_unit_stop() {
+    local mode="${1:-display}" had_power_off=0 timeout=5 power_off=0
+    grep -q 'photopainter_display\.py --power-off' "$RAGNAR_UNIT" && had_power_off=1
+    sed -i '/photopainter_display\.py --power-off/d' "$RAGNAR_UNIT"
+    if [ "$mode" = "display" ] && [ "$SELECTED" = "epd7in3e" ]; then
+        timeout=30; power_off=1
+    elif [ "$had_power_off" = "1" ]; then
+        timeout=30
+        [ "$mode" = "headless" ] && power_off=1
+    fi
+    if [ "$timeout" = "30" ]; then
+        if grep -q '^TimeoutStopSec=' "$RAGNAR_UNIT"; then
+            sed -i 's/^TimeoutStopSec=.*/TimeoutStopSec=30/' "$RAGNAR_UNIT"
+        else
+            sed -i '/^ExecStart=/a TimeoutStopSec=30' "$RAGNAR_UNIT"
+        fi
+    else
+        sed -i 's/^TimeoutStopSec=30$/TimeoutStopSec=5/' "$RAGNAR_UNIT"
+    fi
+    if [ "$power_off" = "1" ]; then
+        sed -i "/^ExecStart=/a ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 $ragnar_PATH/photopainter_display.py --power-off" "$RAGNAR_UNIT"
+    fi
 }
 
 add_groups() {

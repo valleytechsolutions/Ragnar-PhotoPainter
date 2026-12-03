@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import types
 from datetime import datetime
 
@@ -151,6 +152,18 @@ def test_clear_fills_the_panel(panel):
     assert _colours(mock.frames[-1]) == {ink.WHITE}
     epd.Clear(0x3)
     assert _colours(mock.frames[-1]) == {ink.RED}
+    epd.Clear(0x55)                                  # a byte holding one code twice
+    assert _colours(mock.frames[-1]) == {ink.BLUE}
+    # Waveshare's colour constants (24-bit BGR): RED is 0x0000FF, not code 0xF twice
+    for constant, colour in ((epd.RED, ink.RED), (epd.GREEN, ink.GREEN), (epd.YELLOW, ink.YELLOW),
+                             (epd.BLACK, ink.BLACK), (epd.WHITE, ink.WHITE)):
+        epd.Clear(constant)
+        assert _colours(mock.frames[-1]) == {colour}
+    shown = len(mock.frames)
+    for bogus in (0x4, 0x44, 0xF, 0x12, 0x123456):       # codes the panel does not have
+        with pytest.raises(ValueError):
+            epd.Clear(bogus)
+    assert len(mock.frames) == shown
 
 
 def test_command_sequence_sleep_and_wake(panel):
@@ -162,14 +175,43 @@ def test_command_sequence_sleep_and_wake(panel):
     del mock.commands[:]
     epd.display(epd.getbuffer(_white()))
     assert mock.commands == [0x10, 0x04, 0x12, 0x02]   # data, power on, refresh, power off
-    epd.sleep()
-    assert mock.commands[-1] == 0x07 and not mock.powered and not mock.spi_open
+    epd.sleep()                                          # Waveshare's Sleep: power off, deep sleep
+    assert mock.commands[-2:] == [0x02, 0x07] and not mock.powered and not mock.spi_open
     epd.sleep()                                          # already asleep: nothing sent
     assert mock.commands[-1] == 0x07 and mock.commands.count(0x07) == 1
     del mock.commands[:]
     epd.display(epd.getbuffer(_white()))                 # wakes the panel itself
     assert mock.commands[0] == 0xAA and mock.commands[-4:] == [0x10, 0x04, 0x12, 0x02]
     assert epd.refresh_count == 2 and epd.last_refresh_seconds is not None
+
+
+def test_a_panel_that_was_only_initialised_is_powered_off_before_deep_sleep(panel):
+    """Ragnar's start-up check initialises the panel (ending in POWER_ON) and
+    refreshes nothing; sleep() must switch the high voltages off first."""
+    epd, mock = panel
+    assert epd.init() == 0 and mock.commands[-1] == 0x04
+    epd.sleep()
+    assert mock.commands[-2:] == [0x02, 0x07] and not mock.powered
+
+
+def test_the_mock_keeps_a_bounded_history(fast, monkeypatch):
+    monkeypatch.setattr(board, "MOCK_KEEP_FRAMES", 3)
+    mock = board.MockPhotoPainter(out_dir="")
+    epd = ink.EPD(backend=mock)
+    for _ in range(5):
+        epd.display(epd.getbuffer(_white()))
+    assert len(mock.frames) == 3 and mock.frames_shown == 5 and mock.refreshes == 5
+    assert len(mock.commands) <= board.MOCK_KEEP_COMMANDS
+
+
+def test_the_mocks_refresh_takes_its_time_but_power_switching_does_not(monkeypatch):
+    monkeypatch.setattr(board.MockPhotoPainter, "delay_ms", staticmethod(lambda ms: None))
+    mock = board.MockPhotoPainter(out_dir="", busy_ms=600)
+    epd = ink.EPD(backend=mock)
+    epd.init()
+    epd.display(epd.getbuffer(_white()))
+    assert epd.last_refresh_seconds >= 0.6
+    assert epd.last_refresh_seconds < 0.6 + 2 * board.MOCK_POWER_BUSY_MS / 1000 + 0.3
 
 
 def test_a_busy_line_that_never_releases_raises_and_powers_down(fast, monkeypatch):
@@ -235,22 +277,36 @@ def test_mock_writes_each_frame_to_a_folder(tmp_path, fast):
     assert (tmp_path / "frame_0001.png").exists()
 
 
-def test_panel_command_shows_the_test_card_and_clears(fast, capsys):
+@pytest.fixture
+def cli_state(tmp_path, monkeypatch):
+    """The command line's record of the last refresh, in a temporary folder."""
+    path = tmp_path / "data" / ppd.STATE_FILE
+    monkeypatch.setattr(ppd, "default_state_path", lambda: str(path))
+    return path
+
+
+def test_panel_command_shows_the_test_card_and_clears(fast, cli_state, monkeypatch, capsys):
+    waits = []
+    monkeypatch.setattr(ppd.time, "sleep", waits.append)
     mock = board.MockPhotoPainter(out_dir="")
     previous = board.set_backend(mock)
     try:
         assert ppd.main(["--test"]) == 0
-        assert ppd.main(["--clear"]) == 0
+        assert ppd.read_last_refresh(str(cli_state)) is not None   # Ragnar's next start knows
+        assert not waits
+        assert ppd.main(["--clear"]) == 0                          # right after: waits first
     finally:
         board.set_backend(previous)
+    assert len(waits) == 1 and ppd.MIN_GAP_FLOOR - 5 < waits[0] <= ppd.MIN_GAP_FLOOR
     assert len(mock.frames) == 2 and not mock.powered
     assert _colours(mock.frames[0]) == set(ink.PALETTE)
     assert _colours(mock.frames[1]) == {ink.WHITE}
-    assert "six bars" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "six bars" in out and "at least 180 s between refreshes" in out
     assert ink.is_palette_exact(ppd.colour_test_card())
 
 
-def test_panel_command_reports_a_missing_panel(fast, monkeypatch, capsys):
+def test_panel_command_reports_a_missing_panel(fast, cli_state, monkeypatch, capsys):
     monkeypatch.setattr(ink, "BUSY_TIMEOUT_RESET_S", 0.02)
     mock = StuckBusy(out_dir="")
     previous = board.set_backend(mock)
@@ -259,7 +315,79 @@ def test_panel_command_reports_a_missing_panel(fast, monkeypatch, capsys):
     finally:
         board.set_backend(previous)
     assert not mock.powered and not mock.frames
-    assert "panel error" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "panel error" in out and "The panel did not answer" in out
+    assert not cli_state.exists()                    # nothing was refreshed
+
+
+@pytest.mark.parametrize("exc,hint", [
+    (FileNotFoundError(2, "No such file or directory"), "SPI is off"),
+    (RuntimeError("GPIO busy"), "sudo systemctl stop ragnar"),
+    (ModuleNotFoundError("No module named 'spidev'", name="spidev"), "spidev is missing"),
+    (PermissionError(13, "Permission denied"), "sudo"),
+    (ink.EPDBusyTimeout("e-Paper BUSY stayed low"), "did not answer"),
+    (ValueError("something else"), None),
+])
+def test_panel_errors_come_with_what_to_do(exc, hint):
+    got = ppd.panel_error_hint(exc)
+    assert (got is None) if hint is None else (hint in got)
+
+
+class FakePin:
+    def __init__(self):
+        self.level = 0
+        self.closed = False
+
+    def on(self):
+        self.level = 1
+
+    def off(self):
+        self.level = 0
+
+    def close(self):
+        self.closed = True
+
+
+def test_power_off_switches_the_panel_supply_off(capsys):
+    pins = {}
+
+    class FakePi(board.PhotoPainterPi):
+        def _claim_pins(self):
+            for name in ("_rst", "_dc", "_pwr", "_busy"):
+                pins[name] = FakePin()
+                pins[name].level = 1                   # whatever a killed Ragnar left
+                setattr(self, name, pins[name])
+
+    previous = board.set_backend(FakePi())
+    try:
+        assert ppd.main(["--power-off"]) == 0
+    finally:
+        board.set_backend(previous)
+    assert all(pins[n].level == 0 for n in ("_rst", "_dc", "_pwr"))
+    assert all(pin.closed for pin in pins.values())
+    assert "supply is off" in capsys.readouterr().out
+
+
+def test_power_off_with_the_mock_or_busy_pins(capsys):
+    mock = board.MockPhotoPainter(out_dir="")
+    mock.module_init()
+    previous = board.set_backend(mock)
+    try:
+        assert ppd.main(["--power-off"]) == 0 and not mock.powered
+    finally:
+        board.set_backend(previous)
+    assert "Mock panel" in capsys.readouterr().out
+
+    class BusyPi(board.PhotoPainterPi):
+        def _claim_pins(self):
+            raise RuntimeError("GPIO busy")
+
+    previous = board.set_backend(BusyPi())
+    try:
+        assert ppd.main(["--power-off"]) == 1
+    finally:
+        board.set_backend(previous)
+    assert "sudo systemctl stop ragnar" in capsys.readouterr().out
 
 
 # ── refresh policy ───────────────────────────────────────────────────────────
@@ -279,6 +407,10 @@ def test_refresh_policy_decisions():
     assert p.decide(100, 0, True, urgent=True) == (False, "waiting")
     assert p.decide(200, 0, True) == (False, "waiting")
     assert p.decide(300, 0, True) == (True, "changed")
+    # at most KEY_BURST key refreshes in any 180 s
+    assert p.decide(1000, 990, False, key=True, key_burst=ppd.KEY_BURST - 1) == (True, "key press")
+    assert p.decide(1000, 990, False, key=True, key_burst=ppd.KEY_BURST) == \
+        (False, "too many key presses")
 
 
 def test_refresh_policy_floors_and_ordering():
@@ -306,10 +438,22 @@ def test_refresh_policy_from_config_tolerates_junk():
 @pytest.mark.parametrize("text,expected", [
     ("23:00-07:00", (1380, 420)), (" 9:30 - 17:45 ", (570, 1065)), ("", None), (None, None),
     ("25:00-07:00", None), ("10:61-11:00", None), ("10:00-10:00", None), ("nonsense", None),
-    ("7-9", None),
+    ("23-7", (1380, 420)), ("7-9", (420, 540)), ("23.00-07.30", (1380, 450)),
+    ("23h00-7h", (1380, 420)), ("23H-7H", (1380, 420)), ("22:00–06:30", (1320, 390)),
+    ("22:00 — 06:30", (1320, 390)), ("23:00 to 07:00", (1380, 420)),
+    ("18:00-24:00", (1080, 1440)), ("00:00-24:00", (0, 1440)), ("24:00-07:00", None),
+    ("18:00-24:30", None), ("11pm-7am", None), ("23:00-", None), ("2300-0700", None),
+    ("23:0-07:00", None),
 ])
 def test_parse_quiet_hours(text, expected):
     assert ppd.parse_quiet_hours(text) == expected
+
+
+def test_quiet_hours_print_on_the_24_hour_clock():
+    assert ppd.format_quiet_hours((1380, 420)) == "23:00-07:00"
+    assert ppd.format_quiet_hours((1080, 1440)) == "18:00-24:00"
+    assert ppd.in_quiet_hours((1080, 1440), datetime(2026, 1, 1, 23, 59))
+    assert not ppd.in_quiet_hours((1080, 1440), datetime(2026, 1, 1, 0, 0))
 
 
 def test_quiet_hours_wrap_past_midnight():
@@ -341,8 +485,79 @@ def test_signatures_rank_changes():
     said = sigs(says="Something else")
     assert said[0] == urgent and said[1] != normal
     assert sigs(battery=dict(state["battery"], level=81)) == (urgent, normal)   # same 10 %
-    assert sigs(quality=80) == (urgent, normal)                                 # same quarter
-    assert sigs(quality=74)[1] != normal
+    assert sigs(quality=80) == (urgent, normal)          # the bars drawn count, not the reading
+    assert sigs(wifi_level=3)[1] != normal
+    assert sigs(ip="192.168.1.99")[1] != normal          # the address is in every footer
+
+
+def test_signal_bars_hold_at_a_step():
+    """A reading hovering at a step keeps the bars on the panel; it takes a
+    move of WIFI_HOLD past the step to change them."""
+    bars = ppd.wifi_bars
+    assert [bars(q) for q in (None, 0, 8, 28, 52, 70, 100)] == [4, 0, 1, 2, 3, 4, 4]
+    assert bars(51, shown=3) == 3 and bars(53, shown=2) == 2      # within the hold
+    assert bars(48, shown=3) == 2 and bars(56, shown=2) == 3      # well past the step
+    assert bars(20, shown=4) == 1                                 # far away: no hold
+
+
+def test_only_what_the_screen_shows_counts_as_a_change():
+    preview = _load_preview()
+
+    def sigs(name, **changes):
+        state = dict(preview.sample_state(name), **changes)
+        return ppd.PhotoPainterScreen.signatures(state)
+
+    def counts(name, **values):
+        return dict(preview.sample_state(name)["counts"], **values)
+
+    # the System screen: not Ragnar's remarks or the counters, but its own facts
+    system = sigs("system")
+    assert sigs("system", says="Something else", status="SSHBruteforce") == system
+    assert sigs("system", counts=counts("system", crednbr=9, portnbr=99)) == system
+    assert sigs("system", page_sig=("system", "ragnar", 9, 6, 7, 77))[1] != system[1]
+    # the Network screen shows the counters, not the remarks
+    network = sigs("network")
+    assert sigs("network", says="Something else") == network
+    assert sigs("network", counts=counts("network", crednbr=9))[0] != network[0]
+    assert sigs("network", counts=counts("network", portnbr=99))[1] != network[1]
+    # network diagnostics: its own facts and the header, nothing else
+    netdiag = sigs("netdiag")
+    assert sigs("netdiag", says="Something else", counts=counts("netdiag", vulnnbr=5)) == netdiag
+    assert sigs("netdiag", page_sig=("netdiag", ("eth0", False)))[1] != netdiag[1]
+    assert sigs("netdiag", wifi=False)[0] != netdiag[0]          # the header shows Wi-Fi
+
+
+def test_system_and_netdiag_screens_watch_their_own_facts(screen, monkeypatch):
+    s, sd, mock = screen
+    facts = {"hostname": "ragnar", "cpu_temp": 51.0, "mem_used_pct": 40.0,
+             "disk_used_pct": 30.0, "uptime": 7200.0}
+    monkeypatch.setattr(ppd, "system_facts", lambda: dict(facts))
+    s.page = ppd.PAGE_SYSTEM
+    first = s._page_signature(ppd.PAGE_SYSTEM, None)
+    s._shown_sys = s._sig_sys                         # as refresh() does for the frame drawn
+    s._cache = ppd._TTLCache()
+    facts.update(cpu_temp=55.5, mem_used_pct=49.0, uptime=7300.0)      # moved less than 5/10
+    assert s._page_signature(ppd.PAGE_SYSTEM, None) == first
+    s._cache = ppd._TTLCache()
+    facts.update(cpu_temp=49.5)                       # wobbling across 50 is no change either
+    assert s._page_signature(ppd.PAGE_SYSTEM, None) == first
+    s._cache = ppd._TTLCache()
+    facts.update(cpu_temp=56.0)                                       # 5 degrees from the frame
+    assert s._page_signature(ppd.PAGE_SYSTEM, None) != first
+    s._cache = ppd._TTLCache()
+    facts.update(cpu_temp=51.0)
+    assert s._page_signature(ppd.PAGE_SYSTEM, None) == first
+    sd.config["photopainter_quiet_hours"] = "23:00-07:00"              # a row on this screen
+    assert s._page_signature(ppd.PAGE_SYSTEM, None) != first
+    assert s._page_signature(ppd.PAGE_DASHBOARD, None) is None
+    # netdiag reads display.py's diagnostics, at most every NETDIAG_SIG_TTL s
+    calls = []
+    monkeypatch.setattr(s, "_netdiag", lambda: calls.append(1) or {
+        "data": {"eth": {"name": "eth0", "link_detected": True, "ipv4": ["10.0.0.5/24"]}},
+        "wifi": {"ssid": "Office", "signal": -60}})
+    sig = s._page_signature(ppd.PAGE_DASHBOARD, ppd.MODE_NETDIAG)
+    assert sig[0] == "netdiag" and "eth0" in sig[1] and ("10.0.0.5/24",) in sig[1]
+    assert s._page_signature(ppd.PAGE_DASHBOARD, ppd.MODE_NETDIAG) == sig and len(calls) == 1
 
 
 # ── keys ─────────────────────────────────────────────────────────────────────
@@ -406,6 +621,7 @@ def test_a_pin_that_reads_pressed_all_the_time_is_not_a_key(monkeypatch):
 def test_a_key_that_cannot_be_claimed_leaves_the_other(monkeypatch):
     keys, made = _keys(monkeypatch, broken=(5,))
     assert keys.start() and set(keys._buttons) == {"key2"}
+    assert keys.active_pins() == {"key2": 6}           # what the System screen shows
 
 
 def test_key_pins_from_config():
@@ -415,6 +631,8 @@ def test_key_pins_from_config():
                                              "photopainter_keys_pull_up": False})
     assert keys.pins == {"key1": None, "key2": 13} and keys.pull_up is False
     assert ppb.PhotoPainterKeys.from_config({"photopainter_key1_gpio": "x"}).pins["key1"] == 5
+    assert ppb.PhotoPainterKeys.from_config({"photopainter_keys_pull_up": "false"}).pull_up is False
+    assert ppb.PhotoPainterKeys.from_config({"photopainter_keys_pull_up": "on"}).pull_up is True
 
 
 # ── the screen ───────────────────────────────────────────────────────────────
@@ -555,6 +773,97 @@ def test_panel_failure_backs_off_and_keeps_the_preview_fresh(tmp_path, fast, mon
     assert s._panel_failures == 0 and not s._panel_stale and len(mock.frames) == 1
 
 
+def test_a_restart_keeps_the_gap_and_quiet_hours(tmp_path, fast, monkeypatch):
+    monkeypatch.setattr(ppd, "primary_ip", lambda: None)
+    quiet = []
+    monkeypatch.setattr(ppd, "in_quiet_hours", lambda window, when: bool(quiet))
+    sd = _shared(tmp_path, datadir=str(tmp_path / "data"))
+    state_file = tmp_path / "data" / ppd.STATE_FILE
+
+    def new_screen():
+        mock = board.MockPhotoPainter(out_dir="")
+        return ppd.PhotoPainterScreen(shared_data=sd, epd=ink.EPD(backend=mock)), mock
+
+    s, mock = new_screen()
+    assert s.tick(now=1000.0) and s.last_reason == "first frame"     # nothing known: at once
+    recorded = ppd.read_last_refresh(str(state_file))
+    assert recorded is not None and abs(recorded - ppd.time.time()) < 60
+    # Ragnar restarts a minute later: the first frame waits for the 180 s gap
+    ppd.write_last_refresh(str(state_file), ppd.time.time() - 60)
+    s, mock = new_screen()
+    assert not s.tick(now=5000.0) and not mock.frames
+    assert not s.tick(now=5000.0 + 110)
+    assert s.tick(now=5000.0 + 125) and s.last_reason == "first frame"
+    # ...and in quiet hours it waits for them to end
+    ppd.write_last_refresh(str(state_file), ppd.time.time() - 3600)
+    quiet.append(True)
+    s, mock = new_screen()
+    assert not s.tick(now=9000.0) and not mock.frames
+    s.handle_key("key1")                                             # a key still works
+    assert s.tick(now=9001.0) and s.last_reason == "key press"
+    # a record a day old, or one that cannot be read, is no record
+    quiet.clear()
+    ppd.write_last_refresh(str(state_file), ppd.time.time() - 25 * 3600)
+    s, mock = new_screen()
+    assert s.tick(now=1000.0) and s.last_reason == "first frame"
+    state_file.write_text("{not json")
+    s, mock = new_screen()
+    assert s.tick(now=1000.0) and s.last_reason == "first frame"
+    assert not list((tmp_path / "data").glob("*.tmp*"))
+
+
+def test_without_a_data_folder_nothing_is_recorded(screen, tmp_path):
+    s, sd, mock = screen
+    assert s.tick(now=1000.0)
+    assert not list(tmp_path.rglob(ppd.STATE_FILE))
+
+
+def test_key_presses_are_limited_to_three_refreshes_in_three_minutes(screen):
+    s, sd, mock = screen
+    assert s.tick(now=1000.0)
+    t = 1010.0
+    for _ in range(ppd.KEY_BURST):
+        s.handle_key("key1")
+        assert s.tick(now=t) and s.last_reason == "key press"
+        t += 10
+    s.handle_key("key2")                                   # a fourth waits...
+    assert not s.tick(now=t) and s._key_request
+    assert not s.tick(now=1010.0 + ppd.MIN_GAP_FLOOR - 1)
+    assert s.tick(now=1010.0 + ppd.MIN_GAP_FLOOR) and s.last_reason == "key press"
+    assert s.page == ppd.PAGE_NETWORK and len(mock.frames) == 1 + ppd.KEY_BURST + 1
+
+
+def test_no_refresh_starts_while_ragnar_stops(screen):
+    s, sd, mock = screen
+    sd.display_should_exit = True
+    s.handle_key("key1")
+    assert not s.tick(now=1000.0) and not mock.frames and s.renders == 0
+
+
+def test_the_system_screen_tells_the_truth_about_keys_and_quiet_hours(screen):
+    s, sd, mock = screen
+    assert s.keys_text({"key1": 5, "key2": 6}) == "KEY1 refresh, KEY2 next"
+    assert s.keys_text({"key2": 6}) == "KEY2 only (next screen)"
+    assert s.keys_text({"key1": 5}) == "KEY1 only (refresh)"
+    assert s.keys_text({}) == "unavailable" and s.keys_text(None, enabled=False) == "off"
+    s.page = ppd.PAGE_SYSTEM
+    sd.config["photopainter_quiet_hours"] = "11pm-7am"
+    state = s.collect_state()
+    assert state["quiet"] == "11pm-7am" and state["keys"] == {} and state["keys_enabled"]
+    assert ink.is_palette_exact(s.render(state)) and not s.overflow
+
+
+def test_an_unreadable_quiet_hours_value_is_logged_once(screen, monkeypatch):
+    s, sd, mock = screen
+    warnings = []
+    monkeypatch.setattr(ppd.logger, "warning", warnings.append)
+    sd.config["photopainter_quiet_hours"] = "late"
+    assert s._quiet_window() is None and s._quiet_window() is None
+    assert len(warnings) == 1 and "late" in warnings[0]
+    sd.config["photopainter_quiet_hours"] = "23-7"
+    assert s._quiet_window() == (1380, 420) and len(warnings) == 1
+
+
 def test_a_key_press_retries_a_failed_panel_at_once(tmp_path, fast, monkeypatch):
     monkeypatch.setattr(ppd, "primary_ip", lambda: None)
     monkeypatch.setattr(ink, "BUSY_TIMEOUT_RESET_S", 0.02)
@@ -567,12 +876,53 @@ def test_a_key_press_retries_a_failed_panel_at_once(tmp_path, fast, monkeypatch)
     assert s.panel_error is None and len(mock.frames) == 1
 
 
-def test_the_footer_reports_a_panel_error(screen):
+def _red_in_footer(image):
+    """True when the footer band of a frame (or of the paper-coloured web
+    preview) has red in it: the panel error is the only red there."""
+    rgb = image.convert("RGB")
+    band = rgb.crop((0, rgb.height - 38, rgb.width, rgb.height))
+    return bool(_colours(band) & {ink.RED, ink.PREVIEW_PALETTE[3]})
+
+
+def test_the_panel_error_shows_in_the_preview_never_on_the_panel(tmp_path, fast, monkeypatch):
+    monkeypatch.setattr(ppd, "primary_ip", lambda: "192.168.1.42")
+    monkeypatch.setattr(ink, "BUSY_TIMEOUT_RESET_S", 0.02)
+    mock = StuckBusy(out_dir="")
+    s = ppd.PhotoPainterScreen(shared_data=_shared(tmp_path), epd=ink.EPD(backend=mock))
+    preview = tmp_path / "screen.png"
+    assert s.tick(now=1000.0) and s.panel_error
+    assert _red_in_footer(Image.open(preview))               # the web preview says what failed
+    assert s.collect_state()["panel"]["error"] is None       # the frame itself never does
+    assert s.panel_refreshes == 0 and s.renders == 1
+    mock.fail = False
+    s.handle_key("key1")
+    assert s.tick(now=1010.0) and s.panel_error is None
+    assert not _red_in_footer(mock.frames[-1])               # what the paper shows
+    assert not _red_in_footer(Image.open(preview))           # error gone from the preview too
+    assert s.panel_refreshes == 1 and s.renders == 2
+
+
+def test_the_footer_never_overlaps(screen):
     s, sd, mock = screen
-    s.panel_error = "e-Paper BUSY stayed low"
+    font = s.font("regular", 17)
+    now = datetime(2026, 12, 2, 14, 37)
+    address = s.font("mono", 17).getlength("192.168.100.200:8000")
+    for w in (800, 480):
+        room = (w - 14) - (14 + address + 16)
+        for where in ("Dashboard 1/3", "Network diagnostics", "Wardriving 1/3"):
+            for error in (None, "e-Paper BUSY stayed low for 10s during reset (panel missing)"):
+                right, shown = s.footer_texts(font, room, where, now, error)
+                used = font.getlength(right) + (16 + font.getlength(shown) if shown else 0)
+                assert used <= room, (w, where, error, right, shown)
+                if error and w == 800:
+                    assert right.endswith("Updated 14:37") and shown.startswith("Panel: ")
+                if error and w == 480:
+                    assert shown and shown.startswith("Panel: ")     # the error wins in portrait
+    # the whole footer renders in portrait with an error, in the six inks
+    sd.screen_reversed = 90
     state = s.collect_state()
-    assert state["panel"]["error"] == "e-Paper BUSY stayed low"
-    assert ink.is_palette_exact(s.render(state))
+    state["panel"] = dict(state["panel"], error="e-Paper BUSY stayed low")
+    assert ink.is_palette_exact(s.render(state)) and not s.overflow
 
 
 class FakeDisplay:
@@ -652,12 +1002,15 @@ def test_run_sleeps_the_panel_and_stops_cleanly(screen, monkeypatch):
 
     def tick(now=None):
         calls.append(now)
+        assert not mock.powered                     # asleep from the start
+        s.epd.init()                                # as if the stop came mid-refresh
         sd.display_should_exit = True
         return False
 
     monkeypatch.setattr(s, "tick", tick)
     s.run()
-    assert not mock.powered and mock.commands[-1] == 0x07 and calls == [None]
+    assert calls == [None]
+    assert not mock.powered and mock.commands[-2:] == [0x02, 0x07]    # and asleep at the end
 
 
 def test_key_settings_apply_without_a_restart(screen, monkeypatch):
@@ -727,12 +1080,36 @@ def test_shared_knows_the_photopainter():
     assert shared.resolve_epd_type("7in3_photopainter", "epd2in13_V4") == "epd7in3e"
     assert shared.resolve_epd_type("epd7in3e") == "epd7in3e"
     defaults = shared.SharedData.__new__(shared.SharedData).get_default_config()
-    assert (defaults["epd_type"], defaults["ref_width"], defaults["ref_height"]) == ("epd7in3e", 800, 480)
+    # upstream's default display stays: the PhotoPainter is chosen at install
+    assert shared.DEFAULT_EPD_TYPE == defaults["epd_type"] == "epd2in13_V4"
     assert defaults["photopainter_quiet_hours"] == ""
     policy = ppd.RefreshPolicy.from_config(defaults)
     assert (policy.interval, policy.min_gap, policy.max_age) == (300, 180, 21600)
     assert ppb.PhotoPainterKeys.from_config(defaults).pins == {"key1": 5, "key2": 6}
     assert defaults["photopainter_keys_enabled"] is True
+
+
+def test_shared_puts_the_panel_to_sleep_after_its_start_up_check(fast, monkeypatch):
+    import shared
+    mock = board.MockPhotoPainter(out_dir="")
+    epd = ink.EPD(backend=mock)
+
+    class Helper:
+        def __init__(self, epd_type):
+            assert epd_type == "epd7in3e"
+            self.epd = epd
+
+        def init_full_update(self):
+            assert self.epd.init() == 0
+
+    monkeypatch.setattr(shared, "EPDHelper", Helper)
+    sd = shared.SharedData.__new__(shared.SharedData)
+    sd.config = {"epd_type": "epd7in3e"}
+    sd._pager_mode = sd._headless_mode = False
+    sd.initialize_epd_display()
+    assert sd.epd_helper.epd is epd and (sd.width, sd.height) == (800, 480)
+    assert 0xAA in mock.commands                       # it was checked...
+    assert not mock.powered and mock.commands[-2:] == [0x02, 0x07]   # ...and left asleep
 
 
 def _import_display():
@@ -829,6 +1206,36 @@ def test_web_app_accepts_the_photopainter():
     assert {"photopainter_key1_gpio", "photopainter_key2_gpio"} <= webapp.CONFIG_HARDWARE_KEYS
 
 
+def test_the_pwnagotchi_swap_leaves_the_photopainter_panel_alone(monkeypatch):
+    try:
+        import webapp_modern as webapp
+    except Exception as exc:  # pragma: no cover - environment-dependent
+        pytest.skip(f"webapp_modern unimportable here: {exc}")
+
+    class Helper:
+        def display_full(self, image):
+            raise AssertionError("a refresh would still run while Ragnar stops")
+
+    monkeypatch.setattr(webapp.shared_data, "config", {"epd_type": "epd7in3e"}, raising=False)
+    monkeypatch.setattr(webapp.shared_data, "epd_helper", Helper(), raising=False)
+    monkeypatch.setattr(webapp.shared_data, "display_instance", object(), raising=False)
+    webapp._show_epaper_transition("Switching to Pwnagotchi...")
+
+
+@pytest.mark.parametrize("value", ["late", "11pm-7am", "25:00-07:00", "10:00-10:00"])
+def test_the_web_ui_refuses_quiet_hours_it_cannot_read(monkeypatch, value):
+    try:
+        import webapp_modern as webapp
+    except Exception as exc:  # pragma: no cover - environment-dependent
+        pytest.skip(f"webapp_modern unimportable here: {exc}")
+    saved = []
+    monkeypatch.setattr(webapp.shared_data, "save_config", lambda *a, **k: saved.append(1))
+    before = dict(webapp.shared_data.config)
+    payload, status = webapp._apply_config_update({"photopainter_quiet_hours": value})
+    assert status == 400 and not payload["success"] and "24-hour clock" in payload["error"]
+    assert not saved and webapp.shared_data.config == before
+
+
 @pytest.mark.parametrize("script", ["install_ragnar.sh", "installhead.sh",
                                     "scripts/set_display_mode.sh", "update_ragnar.sh"])
 def test_scripts_parse(script):
@@ -854,6 +1261,94 @@ def test_display_mode_unit_wipes_only_panels_that_need_it(tmp_path, epd_type, wi
     assert f"ExecStart=/usr/bin/python3 -OO {install}/Ragnar.py" in text
     assert ("wipe_epd.py" in text) is wipes
     assert json.loads((install / "config" / "shared_config.json").read_text())["epd_type"] == epd_type
+    # the PhotoPainter: time to finish a refresh, and its supply off after a stop
+    photopainter = epd_type == "epd7in3e"
+    assert ("TimeoutStopSec=30\n" in text) is photopainter
+    assert ("TimeoutStopSec=5\n" in text) is not photopainter
+    power_off = f"ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 {install}/photopainter_display.py --power-off"
+    assert (power_off in text) is photopainter
+    assert text.index("[Service]") < text.index("TimeoutStopSec") < text.index("[Install]")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_display_mode_leaving_the_photopainter_keeps_its_stop_settings_once(tmp_path):
+    """The Ragnar that stops right after a switch still drives the panel and
+    stops under the new unit: it keeps the 30 s (and, headless on the same
+    board, the power-off); the switch after that goes back to 5 s."""
+    unit = tmp_path / "ragnar.service"
+    unit.write_text("")
+    install = tmp_path / "Ragnar"
+    install.mkdir()
+    env = dict(os.environ, RAGNAR_PATH=str(install), RAGNAR_UNIT=str(unit),
+               PATH=os.path.dirname(sys.executable) + ":/usr/bin:/bin")
+
+    def switch(*args):
+        out = subprocess.run(["bash", os.path.join(REPO, "scripts", "set_display_mode.sh"), *args,
+                              "--no-restart"], capture_output=True, text=True, env=env, timeout=60)
+        assert out.returncode == 0, out.stdout + out.stderr
+        return unit.read_text()
+
+    power_off = "photopainter_display.py --power-off"
+    switch("display", "epd7in3e")
+    text = switch("headless")
+    assert power_off in text and "TimeoutStopSec=30\n" in text
+    text = switch("display", "epd2in13_V4")
+    assert power_off not in text and "TimeoutStopSec=30\n" in text
+    text = switch("display", "epd2in13_V4")
+    assert power_off not in text and "TimeoutStopSec=5\n" in text
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_installhead_switches_the_stop_settings_both_ways(tmp_path):
+    unit = tmp_path / "ragnar.service"
+    unit.write_text("[Unit]\nDescription=ragnar Service\n\n[Service]\n"
+                    "ExecStart=/usr/bin/python3 -OO /home/ragnar/Ragnar/Ragnar.py\n"
+                    "TimeoutStopSec=5\nKillMode=mixed\n\n[Install]\nWantedBy=multi-user.target\n")
+
+    def switch(selected):
+        mode = "headless" if selected == "headless" else "display"
+        script = ('set -e; RAGNAR_UNIT="$1"; ragnar_PATH=/home/ragnar/Ragnar; SELECTED="$2"; '
+                  'eval "$(sed -n \'/^set_unit_stop() {/,/^}/p\' "$3")"; set_unit_stop "$4"')
+        out = subprocess.run(["bash", "-c", script, "x", str(unit), selected,
+                              os.path.join(REPO, "installhead.sh"), mode],
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        return unit.read_text()
+
+    power_off = ("ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 /home/ragnar/Ragnar/"
+                 "photopainter_display.py --power-off")
+    for _ in range(2):                                   # twice: no duplicate lines
+        text = switch("epd7in3e")
+        assert text.count(power_off) == 1 and text.count("TimeoutStopSec=30\n") == 1
+        assert "TimeoutStopSec=5\n" not in text
+    # headless on the same board keeps the panel's power-off
+    text = switch("headless")
+    assert text.count(power_off) == 1 and text.count("TimeoutStopSec=30\n") == 1
+    # another screen: the stop right after still gets the 30 s, then back to 5 s
+    text = switch("epd7in3e")
+    text = switch("epd2in13_V4")
+    assert power_off not in text and text.count("TimeoutStopSec=30\n") == 1
+    text = switch("epd2in13_V4")
+    assert power_off not in text and text.count("TimeoutStopSec=5\n") == 1
+    assert "TimeoutStopSec=30" not in text
+
+
+def test_installer_writes_the_photopainter_stop_settings():
+    sh = _read("install_ragnar.sh")
+    assert "TimeoutStopSec=${stop_timeout}" in sh and "\n${stop_post}\n" in sh
+    assert ('stop_post="ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 /home/ragnar/Ragnar/'
+            'photopainter_display.py --power-off"') in sh
+    # an existing install without this fork's files is not used for the PhotoPainter
+    check = sh.index('[ ! -f "$dir/photopainter_display.py" ] || '
+                     '[ ! -f "$dir/resources/waveshare_epd/epd7in3e.py" ]')
+    assert check < sh.index("clean_exit 1", check)
+    # checked on an existing tree as found, before a tarball install is reattached
+    # (which would add this fork's files to upstream's code) ...
+    existing = sh.index('photopainter_guard Ragnar\n')
+    assert check < existing < sh.index('Using existing ragnar directory', existing) \
+        < sh.index('git init -q Ragnar', existing)
+    # ... and on the tree that is finally used
+    assert sh.index("cd Ragnar", existing) < sh.index("photopainter_guard .\n", existing)
 
 
 def test_installer_offers_the_photopainter():
@@ -875,3 +1370,51 @@ def test_provenance_still_names_the_official_repository():
     import provenance
     assert provenance.CANONICAL_REPO == "https://github.com/PierreGode/Ragnar.git"
     assert "Pierre Gode" in provenance.author()
+
+
+def test_keys_row_says_off_when_both_pins_are_off(screen):
+    s, sd, mock = screen
+    sd.config.update(photopainter_key1_gpio=-1, photopainter_key2_gpio=-1)
+    s.page = ppd.PAGE_SYSTEM
+    state = s.collect_state()
+    assert state["keys_enabled"] is False
+    assert s.keys_text(state["keys"], state["keys_enabled"]) == "off"
+
+
+def test_refresh_age_uses_the_monotonic_clock_within_a_boot(tmp_path, monkeypatch):
+    path = str(tmp_path / "photopainter_state.json")
+    ppd.write_last_refresh(path)
+    # the wall clock jumps two days ahead (NTP at boot): still a fresh refresh
+    real = time.time
+    monkeypatch.setattr(ppd.time, "time", lambda: real() + 2 * 86400)
+    assert ppd.refresh_age(path) < 60
+    # another boot: only the wall clock can tell
+    monkeypatch.setattr(ppd, "_boot_id", lambda: "another-boot")
+    assert ppd.refresh_age(path) > 86400
+    # a record in the future counts as just now, for the CLI as for the loop
+    monkeypatch.setattr(ppd.time, "time", lambda: real() - 3600)
+    assert ppd.refresh_age(path) == 0.0
+    waited = []
+    monkeypatch.setattr(ppd.time, "sleep", waited.append)
+    ppd._keep_the_gap(path)
+    assert waited == [ppd.MIN_GAP_FLOOR]
+
+
+def test_a_failed_refresh_still_counts_towards_the_gap(screen, tmp_path, monkeypatch):
+    s, sd, mock = screen
+    path = str(tmp_path / "photopainter_state.json")
+    monkeypatch.setattr(s, "_state_path", lambda: path)
+
+    def broken(_buf):
+        raise ppd.ink.EPDBusyTimeout("the panel did not answer")
+    monkeypatch.setattr(s.epd, "display", broken)
+    assert s._push(s.render(s.collect_state()), "test") is False
+    assert ppd.refresh_age(path) < 60
+
+
+def test_no_panel_refresh_once_ragnar_is_stopping(screen):
+    s, sd, mock = screen
+    state = s.cheap_state()
+    sd.display_should_exit = True
+    s.refresh(state, "changed", now=1000.0)
+    assert s.panel_refreshes == 0 and s.renders == 1

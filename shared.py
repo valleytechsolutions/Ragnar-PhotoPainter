@@ -121,9 +121,7 @@ except ImportError:
     MultiInterfaceState = None
     NetworkContextRegistry = None
 
-# This fork is made for the Waveshare RPi Zero PhotoPainter, so a fresh config
-# starts on its 7.3" colour panel (upstream Ragnar defaults to "epd2in13_V4").
-DEFAULT_EPD_TYPE = "epd7in3e"
+DEFAULT_EPD_TYPE = "epd2in13_V4"
 DESIGN_REF_WIDTH = 122   # All layout coordinates are designed for this width
 DESIGN_REF_HEIGHT = 250  # All layout coordinates are designed for this height
 
@@ -1331,6 +1329,16 @@ class SharedData:
             except Exception as ve:
                 logger.warning(f"EPD driver '{epd_type}' buffer validation failed: {ve}, trying auto-detect...")
                 raise  # Fall through to the auto-detect fallback below
+
+            if epd_type == "epd7in3e":
+                # The PhotoPainter's panel must not stay powered up between
+                # refreshes (Waveshare's manual), and its first refresh comes
+                # only once Ragnar has warmed up: deep sleep, supply off, now.
+                # photopainter_display.py wakes it for each refresh.
+                try:
+                    self.epd_helper.epd.sleep()
+                except Exception as exc:
+                    logger.warning(f"PhotoPainter panel did not go to sleep after its start-up check: {exc}")
 
             logger.info(f"EPD {self.config['epd_type']} initialized with size: {self.width}x{self.height}")
         except Exception as e:

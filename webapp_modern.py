@@ -8730,6 +8730,12 @@ def _deferred_self_stop(delay: int = 1) -> None:
 
 def _show_epaper_transition(message: str) -> None:
     """Write a transition message to the e-paper display before swapping services."""
+    if shared_data.config.get('epd_type') == 'epd7in3e':
+        # PhotoPainter: a refresh of its 7.3" colour panel takes ~12 s and
+        # must end in deep sleep, so it would still be running when Ragnar
+        # stops for the swap. The panel keeps Ragnar's last screen instead.
+        logger.info(f"E-paper transition skipped on the PhotoPainter: {message}")
+        return
     try:
         display = getattr(shared_data, 'display_instance', None)
         if not display:
@@ -11288,6 +11294,21 @@ def _apply_config_update(data):
         # change to a restart-bound key earns a restart; see
         # CONFIG_RESTART_REQUIRED_KEYS.
         epd_type_present = 'epd_type' in data
+
+        # PhotoPainter quiet hours it cannot read would silently mean none;
+        # refuse them here, where they can be corrected.
+        if 'photopainter_quiet_hours' in data:
+            quiet = str(data.get('photopainter_quiet_hours') or '').strip()
+            if quiet:
+                try:
+                    from photopainter_display import parse_quiet_hours
+                except Exception:
+                    parse_quiet_hours = None
+                if parse_quiet_hours is not None and parse_quiet_hours(quiet) is None:
+                    return {'success': False,
+                            'error': f"Quiet Hours '{quiet}' is not a time range. Use the "
+                                     "24-hour clock, for example 23:00-07:00, or leave it empty."}, 400
+            data['photopainter_quiet_hours'] = quiet
 
         # Capture pre-update kiosk state so we can detect toggles after save.
         prev_kiosk_enabled = bool(shared_data.config.get('kiosk_enabled', False))

@@ -117,6 +117,9 @@ PY
 fi
 
 # ── Rewrite the systemd unit (mirrors install_ragnar.sh's setup_services) ────
+# Was it set up for the PhotoPainter? (see STOP_TIMEOUT below)
+HAD_POWER_OFF=0
+grep -q 'photopainter_display\.py --power-off' "$UNIT" 2>/dev/null && HAD_POWER_OFF=1
 {
     cat <<EOF
 [Unit]
@@ -139,6 +142,20 @@ EOF
         # SharedData() inits the EPD at import, which would seize SPI0/GPIO.
         echo "Environment=RAGNAR_HEADLESS=1"
     fi
+    STOP_TIMEOUT=5
+    STOP_POST=0
+    if [ "$MODE" = "display" ] && [ "$EPD" = "epd7in3e" ]; then
+        # A PhotoPainter refresh takes ~12 s and has to end with the panel
+        # asleep: time for one under way to finish (see install_ragnar.sh).
+        STOP_TIMEOUT=30
+        STOP_POST=1
+    elif [ "$HAD_POWER_OFF" = "1" ]; then
+        # Leaving the PhotoPainter: the Ragnar that stops next still drives it
+        # and stops under this unit. Headless on the same board keeps the
+        # power-off too (the panel is still there); another screen only the time.
+        STOP_TIMEOUT=30
+        [ "$MODE" = "headless" ] && STOP_POST=1
+    fi
     cat <<EOF
 ExecStart=/usr/bin/python3 -OO ${RAGNAR_PATH}/${ENTRYPOINT}
 WorkingDirectory=${RAGNAR_PATH}
@@ -147,8 +164,15 @@ StandardError=inherit
 Restart=always
 RestartSec=3
 User=root
-TimeoutStopSec=5
+TimeoutStopSec=${STOP_TIMEOUT}
 KillMode=mixed
+EOF
+    if [ "$STOP_POST" = "1" ]; then
+        # ...and the panel's supply off once Ragnar has stopped, however it stopped
+        # (its messages go to the journal: journalctl -t ragnar-photopainter)
+        echo "ExecStopPost=-/usr/bin/systemd-cat -t ragnar-photopainter /usr/bin/python3 ${RAGNAR_PATH}/photopainter_display.py --power-off"
+    fi
+    cat <<EOF
 
 [Install]
 WantedBy=multi-user.target

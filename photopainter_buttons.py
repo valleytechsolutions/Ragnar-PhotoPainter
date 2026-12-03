@@ -66,9 +66,13 @@ class PhotoPainterKeys:
             except (TypeError, ValueError):
                 value = default
             return value if value >= 0 else None
+
+        pull_up = config.get("photopainter_keys_pull_up", True)
+        if isinstance(pull_up, str):            # "false" from a hand-edited config
+            pull_up = pull_up.strip().lower() in ("1", "true", "yes", "on")
         return cls(key1_gpio=pin("photopainter_key1_gpio", DEFAULT_KEY1_GPIO),
                    key2_gpio=pin("photopainter_key2_gpio", DEFAULT_KEY2_GPIO),
-                   pull_up=bool(config.get("photopainter_keys_pull_up", True)))
+                   pull_up=bool(pull_up))
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -113,6 +117,10 @@ class PhotoPainterKeys:
                 return False
             time.sleep(0.05)
         return True
+
+    def active_pins(self):
+        """{'key1': pin, ...} for the keys that were claimed and work."""
+        return {name: self.pins[name] for name in self._buttons}
 
     def stop(self):
         for button in self._buttons.values():

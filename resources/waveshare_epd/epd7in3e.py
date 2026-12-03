@@ -472,11 +472,12 @@ class EPD:
             self.last_refresh_seconds = time.monotonic() - start
 
     def Clear(self, color=WHITE_BYTE):
-        """Fill the panel with one colour. Takes a 4-bit code (0x0-0x6) or a
-        full byte (Waveshare's default 0x11 = white)."""
-        color = int(color)
-        if color <= 0x0F:
-            color = (color << 4) | color
+        """Fill the panel with one colour: a panel code (0x0-0x6, 0x4 is not a
+        colour), a byte holding one code twice (Waveshare's default 0x11 =
+        white), or one of the colour constants (self.WHITE, self.RED, ...).
+        Anything else raises ValueError instead of sending codes the panel
+        does not have."""
+        color = self._clear_byte(color)
         with self._lock:
             self._ensure_awake()
             try:
@@ -489,12 +490,22 @@ class EPD:
             self.refresh_count += 1
 
     def sleep(self):
-        """Deep sleep, then switch the panel's supply off. init() (or the next
-        display()) wakes it."""
+        """Power off, deep sleep, then switch the panel's supply off. init()
+        (or the next display()) wakes it.
+
+        As Waveshare's EPD_7IN3E_Sleep: POWER_OFF and a BUSY wait first, so a
+        panel that was initialised but not refreshed (Ragnar's start-up check)
+        has its high voltages switched off before deep sleep. After a refresh,
+        which already ends with POWER_OFF, the second one is harmless
+        (Waveshare's demo does the same). The supply goes off even when a step
+        fails."""
         with self._lock:
             if self._asleep:
                 return
             try:
+                self.send_command(0x02)  # POWER_OFF
+                self.send_data(0x00)
+                self.ReadBusyH(BUSY_TIMEOUT_POWER_S, "power off")
                 self.send_command(0x07)  # DEEP_SLEEP
                 self.send_data(0XA5)
                 self.hw.delay_ms(2000)
@@ -506,6 +517,25 @@ class EPD:
             self._power_down(cleanup)
 
     # -- helpers --------------------------------------------------------------
+
+    def _clear_byte(self, color):
+        # the colour constants first: self.RED is 0x0000FF, which as a byte
+        # would be the non-existent code 0xF twice
+        named = {self.BLACK: 0x0, self.WHITE: 0x1, self.YELLOW: 0x2, self.RED: 0x3,
+                 self.BLUE: 0x5, self.GREEN: 0x6}
+        value = int(color)
+        if value in named:
+            code = named[value]
+        elif value <= 0x0F:
+            code = value
+        elif value <= 0xFF and (value >> 4) == (value & 0x0F):
+            code = value & 0x0F
+        else:
+            code = None
+        if code not in PANEL_CODES:
+            raise ValueError(f"epd7in3e: no panel colour {color!r}; use a code in "
+                             f"{[hex(c) for c in PANEL_CODES]} or a colour constant")
+        return (code << 4) | code
 
     def _ensure_awake(self):
         if self._asleep or not self.is_initialized:

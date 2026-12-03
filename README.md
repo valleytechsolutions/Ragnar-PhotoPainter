@@ -222,7 +222,7 @@ Ragnar is built on the shoulders of great work by others:
 | [Pwnagotchi](https://github.com/jayofelony/pwnagotchi) | jayofelony | side by side Ragnar Pwnagotchi install with swap function |
 | [RuView](https://github.com/ruvnet/ruview) | ruvnet | WiFi-CSI sensing engine and ESP32 CSI-node firmware behind [RuSense](docs/rusense.md) — camera-free presence, motion, people-count, pose and vital-sign sensing. Ragnar vendors bins from the [PierreGode/RuView](https://github.com/PierreGode/RuView) fork |
 | Networking and more | [Solarflere](https://www.instagram.com/solarflere) | Co-author of the [Authority Verification](docs/nettools.md) suite (Diagnostics by OSI layer, Interfaces) |
-| [RPi Zero PhotoPainter](https://github.com/waveshareteam/RPi_Zero_PhotoPainter) | Waveshare team | The 7.3" e-Paper (E) panel's command sequence and the board's pin map, kept in this fork's PhotoPainter driver (`resources/waveshare_epd/epd7in3e.py`) |
+| [RPi Zero PhotoPainter](https://github.com/waveshareteam/RPi_Zero_PhotoPainter) | Waveshare team | The 7.3" e-Paper (E) panel's command sequence, kept in this fork's PhotoPainter driver (`resources/waveshare_epd/epd7in3e.py`), and the board's pin map and GPIO/SPI calls (`resources/waveshare_epd/epdconfig_photopainter.py`) |
 
 > **[CREDITS.md](docs/CREDITS.md)** — Solarflere identified and curated the CVE corpus behind Ragnar's passive detection suite — **422 CVEs detected** from the wire, 514 named (CVE-1999-0113 → CVE-2026-132825). See the full writeup and numbers there, and the **[CVE Index](docs/CVE.md)** for every CVE with its detector and status.
 

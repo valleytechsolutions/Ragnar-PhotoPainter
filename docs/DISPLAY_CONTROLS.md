@@ -284,9 +284,10 @@ and KEY3. Full table: [M5Stack CardputerZero](M5StackCardputerZero.md).
 
 ## Waveshare RPi Zero PhotoPainter (2 keys)
 
-GPIO pins (BCM): `KEY1=5`, `KEY2=6`, changeable under **Config → PhotoPainter**.
-Each key press refreshes the 7.3" colour panel (about 12 s), so the keys act on
-whole screens:
+GPIO pins (BCM): `KEY1=5`, `KEY2=6`, changeable under
+**Config → Advanced → PhotoPainter**. Each key press refreshes the 7.3" colour
+panel (about 12 s), so the keys act on whole screens, and at most three key
+presses refresh it in any 3 minutes (a fourth waits):
 
 | Key | Press | Hold (1.2 s) |
 |---|---|---|

@@ -21,13 +21,18 @@ this panel display.py hands over to PhotoPainterScreen, which:
     asks for a refresh at least once a day); new credentials or
     vulnerabilities, Wi-Fi loss and similar changes go out as soon as the
     minimum gap allows; photopainter_quiet_hours ("23:00-07:00") holds
-    automatic refreshes overnight (but not the once-a-day one);
+    automatic refreshes overnight (but not the once-a-day one). Only changes
+    to what the current screen shows count. The time of the last refresh is
+    kept in data/photopainter_state.json, so restarting Ragnar does not
+    refresh the panel any sooner than these rules allow;
   * answers the board's keys at once: KEY1 refreshes now, KEY2 shows the next
-    screen (hold it for the dashboard) -- see photopainter_buttons.py;
+    screen (hold it for the dashboard) -- see photopainter_buttons.py. At
+    most three key refreshes in any three minutes; a fourth waits;
   * puts the panel into deep sleep with its supply switched off between
-    refreshes;
+    refreshes, and on the way out;
   * writes every frame it shows to the web UI's screen.png, in colours close
-    to how the paper looks, so the web preview shows what the panel shows.
+    to how the paper looks, so the web preview shows what the panel shows
+    (plus, in its footer, any error from the panel).
 
 Screens: Dashboard, Network (hosts and loot), System. Wardriving and the
 network-diagnostic mode take over the dashboard while they run.
@@ -36,7 +41,9 @@ Every frame is drawn with the six inks only (text without anti-aliasing,
 sprites pre-dithered), so the driver maps it to the panel 1:1.
 """
 
+import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -44,6 +51,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections import deque
 from datetime import datetime
 
 from PIL import Image, ImageDraw, ImageFont
@@ -79,11 +87,37 @@ DEFAULT_MAX_REFRESH_AGE = 6 * 3600
 MIN_GAP_FLOOR = 180           # automatic refreshes never come closer than this
 MAX_REFRESH_AGE_CAP = 24 * 3600   # ...nor further apart, even in quiet hours
 KEY_REFRESH_GAP = 5           # a key press may refresh this soon after the last one
+KEY_BURST = 3                 # ...but only this many key refreshes in any MIN_GAP_FLOOR s
 STATE_POLL_S = 2.0            # how often the (cheap) state is compared
 TICK_S = 0.2
 WARMUP_TIMEOUT_S = 60
-PANEL_RETRY_S = (60, 120, 300, 600, 1800)
+# After a failed refresh the panel is left alone this long (then the next
+# step, ...): a failure can come after the panel has already refreshed, so
+# the first retry keeps the 180 s gap too.
+PANEL_RETRY_S = (180, 300, 600, 1800)
+STATE_FILE = "photopainter_state.json"     # in Ragnar's data folder: the last refresh
+NETDIAG_SIG_TTL = 30          # s between checks of the network-diagnostic facts
+FOOTER_ERROR_MIN_W = 180      # px the footer keeps for a panel error before shortening
 WEB_PORT = 8000
+SYSTEM_STEPS = (("cpu_temp", 5), ("mem_used_pct", 10), ("disk_used_pct", 5))
+WIFI_BAR_STEPS = (8, 28, 52, 70)   # signal quality (0-100) for 1..4 bars
+WIFI_HOLD = 3                      # how far past a step before the bars change
+
+
+def wifi_bars(quality, shown=None):
+    """Signal bars (0-4) for a quality of 0-100 (None: 4, no reading). With
+    `shown`, the bars on the panel, a reading within WIFI_HOLD of a step
+    keeps them, so a signal hovering at a step does not flip them back and
+    forth (each flip would be a full refresh)."""
+    if quality is None:
+        return 4
+    level = sum(1 for t in WIFI_BAR_STEPS if quality >= t)
+    if shown is not None and shown != level:
+        lowest = sum(1 for t in WIFI_BAR_STEPS if quality >= t + WIFI_HOLD)
+        highest = sum(1 for t in WIFI_BAR_STEPS if quality >= t - WIFI_HOLD)
+        if lowest <= shown <= highest:
+            return shown
+    return level
 
 COUNT_KEYS = ("targetnbr", "portnbr", "vulnnbr", "crednbr", "zombiesnbr",
               "datanbr", "networkkbnbr", "attacksnbr", "coinnbr", "levelnbr")
@@ -138,23 +172,34 @@ def cfg_bool(config, key, default):
     return bool(value)
 
 
-_QUIET_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
+_QUIET_TIME = r"(\d{1,2})(?:[:.h](\d{2})?)?"
+_QUIET_RE = re.compile(r"^\s*" + _QUIET_TIME + r"\s*(?:-|–|—|to)\s*" + _QUIET_TIME + r"\s*$",
+                       re.IGNORECASE)
 
 
 def parse_quiet_hours(text):
-    """'23:00-07:00' -> (start_minute, end_minute); None when empty/invalid."""
+    """'23:00-07:00' -> (start_minute, end_minute); None when empty or not a
+    time range. 24-hour clock. Also takes 23.00-07.00, 23h00-07h00, 23-7,
+    an en or em dash or 'to' between the times, and 24:00 as the end
+    ('18:00-24:00' is until midnight). Start and end may not be equal."""
     if not text:
         return None
     match = _QUIET_RE.match(str(text))
     if not match:
         return None
-    h1, m1, h2, m2 = (int(g) for g in match.groups())
-    if h1 > 23 or h2 > 23 or m1 > 59 or m2 > 59:
+    h1, m1, h2, m2 = (int(g) if g else 0 for g in match.groups())
+    if h1 > 23 or m1 > 59 or m2 > 59 or h2 > 24 or (h2 == 24 and m2):
         return None
     start, end = h1 * 60 + m1, h2 * 60 + m2
     if start == end:
         return None
     return start, end
+
+
+def format_quiet_hours(window):
+    """(start_minute, end_minute) -> '23:00-07:00'."""
+    start, end = window
+    return "{:02d}:{:02d}-{:02d}:{:02d}".format(*divmod(start, 60), *divmod(end, 60))
 
 
 def in_quiet_hours(window, when):
@@ -188,12 +233,17 @@ class RefreshPolicy:
                                lo=MIN_GAP_FLOOR, hi=MAX_REFRESH_AGE_CAP),
         )
 
-    def decide(self, now, last_refresh, changed, urgent=False, key=False, quiet=False):
-        """(refresh?, reason). `last_refresh` is when the last refresh ended."""
+    def decide(self, now, last_refresh, changed, urgent=False, key=False, quiet=False,
+               key_burst=0):
+        """(refresh?, reason). `last_refresh` is when the last refresh ended
+        (None: unknown, so the first frame goes out at once); `key_burst` is
+        how many key presses refreshed the panel in the last MIN_GAP_FLOOR s."""
         if last_refresh is None:
             return True, "first frame"
         since = now - last_refresh
         if key:
+            if key_burst >= KEY_BURST:
+                return False, "too many key presses"
             return since >= KEY_REFRESH_GAP, "key press"
         if since >= MAX_REFRESH_AGE_CAP:
             return True, "periodic"         # once a day, quiet hours or not
@@ -332,6 +382,31 @@ class _TTLCache:
         self._data[key] = (now, value)
         return value
 
+    def get_in_background(self, key, ttl, fetch):
+        """Like get(), but a stale or missing value is fetched in a thread of
+        its own, so a slow fetch never holds up the caller (the display
+        loop): this returns what is there now (None at first)."""
+        now = time.monotonic()
+        hit = self._data.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+        busy = self._data.setdefault("_busy", set())
+        if key not in busy:
+            busy.add(key)
+
+            def work():
+                try:
+                    value = fetch()
+                except Exception as exc:
+                    logger.debug(f"PhotoPainter: {key} unavailable: {exc}")
+                    old = self._data.get(key)
+                    value = old[1] if old else None
+                self._data[key] = (time.monotonic(), value)
+                busy.discard(key)
+
+            threading.Thread(target=work, name=f"photopainter-{key}", daemon=True).start()
+        return hit[1] if hit else None
+
 
 # ── system facts (read at render time, cached) ─────────────────────────────
 
@@ -405,6 +480,81 @@ def ragnar_version(repo_dir):
     return None
 
 
+# ── when the panel last refreshed (kept across restarts) ───────────────────
+
+def default_state_path():
+    """data/photopainter_state.json next to this file (Ragnar's data folder)."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", STATE_FILE)
+
+
+def _boot_id():
+    """This boot's id (Linux), to tell whether a saved monotonic time is ours."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _read_refresh_record(path):
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            record = json.load(f)
+        value = float(record["last_refresh"])
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return None
+    if not (math.isfinite(value) and value > 0):
+        return None
+    return record
+
+
+def read_last_refresh(path):
+    """Wall-clock time (time.time()) of the panel's last refresh, or None."""
+    record = _read_refresh_record(path)
+    return float(record["last_refresh"]) if record else None
+
+
+def refresh_age(path):
+    """Seconds since the panel's last refresh (never negative), or None
+    with no record. Within the same boot this uses the monotonic clock, so
+    the clock being set at boot (NTP, RTC) cannot make an old refresh look
+    recent or a recent one old; otherwise the wall clock."""
+    record = _read_refresh_record(path)
+    if record is None:
+        return None
+    mono = record.get("monotonic")
+    if (record.get("boot_id") and record.get("boot_id") == _boot_id()
+            and isinstance(mono, (int, float)) and math.isfinite(mono)):
+        return max(0.0, time.monotonic() - mono)
+    return max(0.0, time.time() - float(record["last_refresh"]))
+
+
+def write_last_refresh(path, when=None):
+    """Record a panel refresh, atomically. Failures are only logged."""
+    if not path:
+        return
+    tmp = path[:-len(".json")] + ".tmp.json" if path.endswith(".json") else path + ".tmp"
+    wall = time.time()
+    when = wall if when is None else when
+    record = {"last_refresh": when, "monotonic": time.monotonic() - (wall - when),
+              "boot_id": _boot_id()}
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception as exc:
+        logger.debug(f"PhotoPainter: last refresh not recorded: {exc}")
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
 # ── the screen ───────────────────────────────────────────────────────────────
 
 class PhotoPainterScreen:
@@ -431,15 +581,22 @@ class PhotoPainterScreen:
         self.keys = None
         self._keys_cfg = None            # key settings the keys were set up with
         self.epd = epd if epd is not None else self._panel_from_display()
-        self._last_refresh = None
+        self._last_refresh = None       # monotonic time the last refresh ended
+        self._last_refresh_loaded = False
         self._shown_sigs = None
+        self._shown_sys = None          # System screen values the last frame was judged on
+        self._sig_sys = None
+        self._shown_wifi_level = None   # signal bars on the last frame
         self._key_request = False
+        self._key_refreshes = deque()   # when recent key presses refreshed (KEY_BURST)
         self._next_poll = 0.0
         self._panel_failures = 0
         self._panel_retry_at = 0.0
         self._panel_stale = False       # the panel missed a frame (failure / back-off)
+        self._quiet_warned = None
         self.panel_error = None
-        self.refreshes = 0
+        self.renders = 0                # frames drawn (panel and web preview)
+        self.panel_refreshes = 0        # refreshes the panel completed
         self.overflow = []              # rows a layout had to leave out (see draw_rows)
         self.last_reason = None
         self.started = time.time()
@@ -525,17 +682,20 @@ class PhotoPainterScreen:
         finally:
             if self.keys is not None:
                 self.keys.stop()
+            self._panel_to_sleep()
             logger.info("PhotoPainter screen stopped")
 
     def _panel_to_sleep(self):
-        """shared.py's start-up init leaves the panel powered up; it should
-        not sit like that while Ragnar warms up. The first refresh wakes it."""
+        """Deep sleep with the panel's supply off, unless it already is. At
+        start in case the start-up check left it powered, and on the way out
+        so Ragnar never stops with the panel powered. The first refresh
+        wakes it."""
         if self.epd is None:
             return
         try:
             self.epd.sleep()
         except Exception as exc:
-            logger.debug(f"PhotoPainter: panel sleep at start failed: {exc}")
+            logger.debug(f"PhotoPainter: panel sleep failed: {exc}")
 
     def _should_exit(self):
         return bool(getattr(self.sd, "display_should_exit", False))
@@ -574,6 +734,8 @@ class PhotoPainterScreen:
         if not self._key_request and now < self._next_poll:
             return False
         self._next_poll = now + STATE_POLL_S
+        if not self._last_refresh_loaded:
+            self._load_last_refresh(now)
         self._sync_keys()
         if self.d is not None:
             # What display.py's own loop does each pass: a new remark every
@@ -585,21 +747,55 @@ class PhotoPainterScreen:
                 logger.debug(f"PhotoPainter: comment update failed: {exc}")
         state = self.cheap_state()
         sigs = self.signatures(state)
+        first = self._shown_sigs is None
         changed = sigs != self._shown_sigs
-        urgent = self._shown_sigs is None or sigs[0] != self._shown_sigs[0]
-        cfg = self.sd.config
-        quiet = in_quiet_hours(parse_quiet_hours(cfg.get("photopainter_quiet_hours", "")), datetime.now())
-        policy = RefreshPolicy.from_config(cfg)
+        urgent = first or sigs[0] != self._shown_sigs[0]
+        quiet = in_quiet_hours(self._quiet_window(), datetime.now())
+        policy = RefreshPolicy.from_config(self.sd.config)
+        while self._key_refreshes and now - self._key_refreshes[0] >= MIN_GAP_FLOOR:
+            self._key_refreshes.popleft()
         if self._panel_stale and not self._key_request and not quiet and now >= self._panel_retry_at:
             due, reason = True, "panel retry"
         else:
             due, reason = policy.decide(now, self._last_refresh, changed, urgent,
-                                        key=self._key_request, quiet=quiet)
-        if not due:
+                                        key=self._key_request, quiet=quiet,
+                                        key_burst=len(self._key_refreshes))
+        if not due or self._should_exit():     # never start a refresh while Ragnar stops
             return False
+        if first and reason in ("important change", "changed", "periodic"):
+            reason = "first frame"              # after a restart, once the gap allows
+        if reason == "key press":
+            self._key_refreshes.append(now)
         self._key_request = False
         self.refresh(state, reason, sigs, now=now)
         return True
+
+    def _state_path(self):
+        datadir = getattr(self.sd, "datadir", None)
+        return os.path.join(datadir, STATE_FILE) if datadir else None
+
+    def _load_last_refresh(self, now):
+        """When the panel last refreshed, from before a restart, so the first
+        frame still keeps the minimum gap and quiet hours. With no record (or
+        one a day old or more) the first frame goes out at once."""
+        self._last_refresh_loaded = True
+        if self._last_refresh is not None:
+            return
+        age = refresh_age(self._state_path())   # a clock that went back: as if just now
+        if age is not None and age < MAX_REFRESH_AGE_CAP:
+            self._last_refresh = now - age
+            logger.info(f"PhotoPainter: the panel last refreshed {fmt_duration(age)} ago")
+
+    def _quiet_window(self):
+        """The quiet-hours window from the config; a value that is not a time
+        range means none, with one warning in the log."""
+        text = self.sd.config.get("photopainter_quiet_hours", "") or ""
+        window = parse_quiet_hours(text)
+        if window is None and str(text).strip() and text != self._quiet_warned:
+            self._quiet_warned = text
+            logger.warning(f"PhotoPainter: photopainter_quiet_hours {text!r} is not a time range "
+                           "such as 23:00-07:00 (24-hour clock); no quiet hours until it is fixed")
+        return window
 
     def handle_key(self, event):
         if event in ("key1", "key1_long"):        # a held KEY1 still refreshes
@@ -717,12 +913,16 @@ class PhotoPainterScreen:
         return {
             "page": self.page,
             "mode": mode,
+            "page_sig": self._page_signature(self.page, mode),
             "title": self._title(),
             "status": getattr(sd, "ragnarorch_status", "IDLE") or "IDLE",
             "says": getattr(sd, "ragnarsays", "") or "",
             "wifi_text": getattr(sd, "ragnarstatustext2", "") or "",
             "wifi": bool(getattr(sd, "wifi_connected", False)),
             "quality": quality if isinstance(quality, (int, float)) else None,
+            "wifi_level": wifi_bars(quality if isinstance(quality, (int, float)) else None,
+                                    self._shown_wifi_level),
+            "ip": self._cache.get("ip", 30, primary_ip),
             "ap": bool(getattr(sd, "ap_mode_active", False)),
             "ap_clients": int(getattr(sd, "ap_client_count", 0) or 0),
             "usb": bool(getattr(sd, "usb_active", False)),
@@ -735,23 +935,92 @@ class PhotoPainterScreen:
             "wardriving": self._wardriving_counts() if mode == MODE_WARDRIVING else None,
         }
 
+    def _page_signature(self, page, mode):
+        """What the screen on show has beyond the shared state, in coarse
+        steps, so that a change there counts as a change (and nothing finer
+        does: a refresh is a 12 s flash)."""
+        if mode == MODE_NETDIAG:
+            # The diagnostics take seconds (nmcli, ethtool, DNS), so they are
+            # fetched in the background; the frame draws the same result.
+            return ("netdiag", self._netdiag_summary(self._netdiag_now()))
+        if page == PAGE_SYSTEM:
+            facts = self._cache.get("sys", 20, system_facts) or {}
+            # A value counts as changed once it is SYSTEM_STEPS away from the
+            # one the last frame was judged on, not when it crosses a fixed
+            # step (a temperature wobbling around 50 degC would refresh the
+            # panel every few minutes).
+            shown = self._shown_sys or {}
+            held = {}
+            for key, step in SYSTEM_STEPS:
+                value, before = facts.get(key), shown.get(key)
+                held[key] = (before if value is not None and before is not None
+                             and abs(value - before) < step else value)
+            self._sig_sys = held
+            uptime = facts.get("uptime")
+            policy = RefreshPolicy.from_config(self.sd.config)
+            return ("system", facts.get("hostname"), tuple(held[k] for k, _ in SYSTEM_STEPS),
+                    None if uptime is None else int(uptime // 3600),
+                    str(self.sd.config.get("photopainter_quiet_hours", "") or "").strip(),
+                    policy.interval, tuple(sorted(self._working_keys().items())),
+                    self._keys_configured())
+        return None
+
+    def _keys_configured(self):
+        """Whether the settings ask for any key at all (enabled, a pin set)."""
+        cfg = self.sd.config
+        if not cfg_bool(cfg, "photopainter_keys_enabled", True):
+            return False
+        try:
+            from photopainter_buttons import PhotoPainterKeys
+            return any(pin is not None for pin in PhotoPainterKeys.from_config(cfg).pins.values())
+        except Exception:
+            return True
+
+    def _netdiag_now(self):
+        """The background netdiag result, fetched here if there is none yet."""
+        nd = self._cache.get_in_background("netdiag", NETDIAG_SIG_TTL, self._netdiag)
+        return nd if nd is not None else self._cache.get("netdiag", NETDIAG_SIG_TTL, self._netdiag)
+
+    @staticmethod
+    def _netdiag_summary(nd):
+        nd = nd or {}
+        data = nd.get("data") or {}
+        eth = data.get("eth") or {}
+        gw = data.get("gateway") or {}
+        lldp = data.get("lldp") or {}
+        neighbor = lldp.get("neighbor") or {}
+        wifi = nd.get("wifi") or {}
+        return (eth.get("name"), eth.get("link_detected"), eth.get("operstate"), eth.get("speed"),
+                eth.get("duplex"), tuple(eth.get("ipv4") or ()), eth.get("ip_method"),
+                data.get("eth_count"), gw.get("ip"), gw.get("ptr"),
+                tuple((data.get("dns") or [])[:2]), lldp.get("installed", True),
+                neighbor.get("switch_name"), neighbor.get("port_descr") or neighbor.get("port_id"),
+                neighbor.get("vlan_id"), neighbor.get("protocol"), neighbor.get("mgmt_ip"),
+                wifi.get("ssid"), wifi.get("band"), wifi.get("channel"))
+
     @staticmethod
     def signatures(state):
         """(urgent, normal): a change in `urgent` may refresh after the
-        minimum gap, any other change waits for the refresh interval."""
+        minimum gap, any other change waits for the refresh interval. Only
+        what the screen on show draws counts: the header everywhere, Ragnar's
+        status and remarks on the dashboard, the counters on the dashboard and
+        the Network screen, and each screen's own facts (page_sig)."""
+        mode, page = state["mode"], state["page"]
         c = state["counts"]
         bat = state.get("battery") or {}
         level = bat.get("level")
         low = level is not None and level < 15 and not bat.get("charging")
-        urgent = (state["page"], state["mode"], state["rotation"], state["wifi"], state["ap"],
-                  c["crednbr"], c["vulnnbr"], c["zombiesnbr"], low)
-        quality = state.get("quality")
-        normal = (state["status"], state["says"], state["wifi_text"],
-                  None if quality is None else int(quality) // 25,
+        dashboard = mode is None and page == PAGE_DASHBOARD
+        counters = mode != MODE_NETDIAG and (dashboard or page == PAGE_NETWORK)
+        wardriving = mode == MODE_WARDRIVING and page == PAGE_DASHBOARD
+        urgent = (page, mode, state["rotation"], state["wifi"], state["ap"], low,
+                  (c["crednbr"], c["vulnnbr"], c["zombiesnbr"]) if counters else None)
+        normal = ((state["status"], state["says"]) if dashboard else None,
+                  state["wifi_text"], state.get("wifi_level"), state.get("ip"),
                   state["ap_clients"], state["usb"], state["pan"], state["bt"], state["manual"],
-                  state["title"], tuple(c[k] for k in COUNT_KEYS),
+                  state["title"], tuple(c[k] for k in COUNT_KEYS) if counters else None,
                   None if level is None else level // 10, bat.get("charging"),
-                  state.get("wardriving"))
+                  state.get("wardriving") if wardriving else None, state.get("page_sig"))
         return urgent, normal
 
     def collect_state(self, state=None):
@@ -770,12 +1039,15 @@ class PhotoPainterScreen:
         state["ip"] = self._cache.get("ip", 30, primary_ip)
         state["page_index"] = PAGES.index(state["page"]) + 1
         state["page_count"] = len(PAGES)
-        state["panel"] = {"present": self.epd is not None, "error": self.panel_error,
-                          "refreshes": self.refreshes,
+        # The panel's own error is not part of the frame: drawn on the paper it
+        # would stay there after the problem is gone. The web preview adds it
+        # (see _write_preview).
+        state["panel"] = {"present": self.epd is not None, "error": None,
+                          "refreshes": self.panel_refreshes,
                           "last_s": getattr(self.epd, "last_refresh_seconds", None)}
         page, mode = state["page"], state["mode"]
         if mode == MODE_NETDIAG:
-            state["netdiag"] = self._netdiag()
+            state["netdiag"] = self._netdiag_now()
         elif mode == MODE_WARDRIVING and page == PAGE_DASHBOARD:
             state["wd"] = self._wardriving()
         elif page == PAGE_NETWORK:
@@ -784,10 +1056,21 @@ class PhotoPainterScreen:
         elif page == PAGE_SYSTEM:
             state["sys"] = self._cache.get("sys", 20, system_facts) or {}
             state["version"] = self._cache.get("version", 3600, lambda: ragnar_version(self.repo_dir))
-            state["keys"] = self.keys.pins if self.keys is not None else None
+            state["keys"] = self._working_keys()
+            state["keys_enabled"] = self._keys_configured()
             state["policy"] = RefreshPolicy.from_config(sd.config)
-            state["quiet"] = sd.config.get("photopainter_quiet_hours", "") or ""
+            state["quiet"] = str(sd.config.get("photopainter_quiet_hours", "") or "").strip()
         return state
+
+    def _working_keys(self):
+        """{'key1': pin, 'key2': pin} for the keys that were set up and work."""
+        if self.keys is None:
+            return {}
+        try:
+            return dict(self.keys.active_pins())
+        except Exception:
+            return {name: pin for name, pin in (getattr(self.keys, "pins", None) or {}).items()
+                    if pin is not None}
 
     def _hosts(self):
         db = getattr(self.sd, "db", None)
@@ -861,27 +1144,49 @@ class PhotoPainterScreen:
         started = time.monotonic()
         full = self.collect_state(state)
         image = self.render(full)
-        self.write_preview(image)
+        preview_error = self._write_preview(full, image)
         native = self.to_native(image, full["rotation"])
-        if self.epd is not None:
+        if self.epd is not None and self._should_exit():
+            pass                                # Ragnar began stopping while this rendered
+        elif self.epd is not None:
             if reason in ("key press", "panel retry", "first frame") or now >= self._panel_retry_at:
                 if not self._push(native, reason):
                     wait = PANEL_RETRY_S[min(self._panel_failures, len(PANEL_RETRY_S)) - 1]
                     self._panel_retry_at = now + (time.monotonic() - started) + wait
             else:
                 self._panel_stale = True        # it gets this frame when the back-off ends
-        self.refreshes += 1
+            if self.panel_error != preview_error:
+                self._write_preview(full, image)    # the error appeared or went away
+        self.renders += 1
         self.last_reason = reason
         self._last_refresh = now + (time.monotonic() - started)   # when it ended
         self._shown_sigs = sigs if sigs is not None else self.signatures(state)
+        self._shown_wifi_level = state.get("wifi_level")
+        if state.get("page") == PAGE_SYSTEM and state.get("mode") is None:
+            self._shown_sys = self._sig_sys
         return image
+
+    def _write_preview(self, full, image):
+        """The web preview: the frame, with the panel's error in the footer
+        while there is one. Returns the error it shows."""
+        error = self.panel_error if self.epd is not None else None
+        if error:
+            image = self.render(dict(full, panel=dict(full.get("panel") or {}, error=error)))
+        self.write_preview(image)
+        return error
 
     def _push(self, native, reason):
         """One full refresh of the panel, then deep sleep with its supply off.
         False when the panel failed (the caller schedules the retry)."""
         try:
             started = time.monotonic()
-            self.epd.display(self.epd.getbuffer(native, dither="none"))
+            buf = self.epd.getbuffer(native, dither="none")
+            # Recorded before as well as after: a refresh that fails or is cut
+            # off part-way still counts towards the gap after a restart.
+            write_last_refresh(self._state_path())
+            self.epd.display(buf)
+            self.panel_refreshes += 1
+            write_last_refresh(self._state_path())
             self.epd.sleep()
             self._panel_failures = 0
             self._panel_retry_at = 0.0
@@ -1123,8 +1428,9 @@ class PhotoPainterScreen:
             ssid = ""
         bars_w = 26
         x_bars = right - bars_w
-        quality = state.get("quality")
-        level = 4 if quality is None else sum(1 for t in (8, 28, 52, 70) if quality >= t)
+        level = state.get("wifi_level")
+        if level is None:
+            level = wifi_bars(state.get("quality"))
         for i in range(4):
             bh = 6 + i * 4
             bx = x_bars + i * 7
@@ -1157,15 +1463,29 @@ class PhotoPainterScreen:
             where = "Wardriving" if (mode == MODE_WARDRIVING and state.get("page") == PAGE_DASHBOARD) \
                 else PAGE_TITLES.get(state.get("page"), "")
             where += f" {state.get('page_index', 1)}/{state.get('page_count', len(PAGES))}"
-        right = f"{where}   Updated {now:%H:%M}"
+        error = (state.get("panel") or {}).get("error")
+        right, error_text = self.footer_texts(font, (w - 14) - (x + 16), where, now, error)
         draw.text((w - 14, cy), right, font=font, fill=BLACK, anchor="rm")
-        panel = state.get("panel") or {}
-        if panel.get("error"):
-            room = w - 14 - font.getlength(right) - 16 - (x + 16)
-            if room > 60:
-                draw.text((x + 16, cy), ellipsize(font, "Panel: " + panel["error"], room),
-                          font=font, fill=RED, anchor="lm")
+        if error_text:
+            draw.text((x + 16, cy), error_text, font=font, fill=RED, anchor="lm")
         return fy
+
+    @staticmethod
+    def footer_texts(font, room, where, now, error=None):
+        """(right-hand text, panel-error text or None) for `room` px of footer
+        after the address. The right-hand text gets shorter rather than run
+        into anything: 'Network 2/3   Updated 14:37', 'Network 2/3  14:37',
+        '14:37'; with a panel error it shortens until the error has
+        FOOTER_ERROR_MIN_W px (time only, at worst)."""
+        candidates = (f"{where}   Updated {now:%H:%M}", f"{where}  {now:%H:%M}", f"{now:%H:%M}")
+        keep = (16 + FOOTER_ERROR_MIN_W) if error else 0
+        right = next((t for t in candidates if font.getlength(t) + keep <= room), candidates[-1])
+        error_text = None
+        if error:
+            error_room = room - font.getlength(right) - 16
+            if error_room > 60:
+                error_text = ellipsize(font, "Panel: " + error, error_room)
+        return right, error_text
 
     def message(self, draw, box, title, detail=None, colour=BLACK):
         cx = (box[0] + box[2]) // 2
@@ -1440,20 +1760,24 @@ class PhotoPainterScreen:
 
         policy = state.get("policy") or RefreshPolicy()
         panel = state.get("panel") or {}
-        keys = state.get("keys")
         last = panel.get("last_s")
+        refreshes = panel.get("refreshes", 0)
         ragnar_rows = [
             ("Version", state.get("version") or "-", BLACK),
             ("Mode", "Manual" if state.get("manual") else "Automatic", BLACK),
-            ("Panel", ("refreshed {} times".format(panel.get("refreshes", 0))
+            ("Panel", (f"refreshed {refreshes} time{'s' if refreshes != 1 else ''}"
                        + (f", {last:.0f} s each" if last else ""))
              if panel.get("present") else "not found (web preview only)",
              BLACK if panel.get("present") else RED),
             ("Refresh", f"every {fmt_duration(policy.interval)} when changed", BLACK),
         ]
-        if state.get("quiet"):
-            ragnar_rows.append(("Quiet hours", state["quiet"], BLACK))
-        ragnar_rows.append(("Keys", "KEY1 refresh, KEY2 next" if keys else "off", BLACK))
+        quiet = str(state.get("quiet") or "").strip()
+        if quiet:
+            window = parse_quiet_hours(quiet)
+            ragnar_rows.append(("Quiet hours", format_quiet_hours(window), BLACK) if window
+                               else ("Quiet hours", f"not a time range: {quiet}", RED))
+        ragnar_rows.append(("Keys", self.keys_text(state.get("keys"), state.get("keys_enabled", True)),
+                            BLACK))
 
         if portrait:
             y = self.draw_rows(draw, left, y0, "Network", BLUE, network_rows, row_h=24)
@@ -1467,6 +1791,18 @@ class PhotoPainterScreen:
                 self.draw_gauge(draw, left[0], y + 10, left[2], bat["level"])
             y = self.draw_rows(draw, right, y0, "Device", BLACK, device_rows)
             self.draw_rows(draw, right, y + 12, "Ragnar", RED, ragnar_rows)
+
+    @staticmethod
+    def keys_text(keys, enabled=True):
+        """The System screen's word on the keys, from the keys that work."""
+        keys = keys or {}
+        if "key1" in keys and "key2" in keys:
+            return "KEY1 refresh, KEY2 next"
+        if "key1" in keys:
+            return "KEY1 only (refresh)"
+        if "key2" in keys:
+            return "KEY2 only (next screen)"
+        return "unavailable" if enabled else "off"
 
     def draw_gauge(self, draw, x0, y, x1, level):
         """A battery-shaped bar filled to `level` percent."""
@@ -1711,10 +2047,66 @@ def colour_test_card(width=ink.EPD_WIDTH, height=ink.EPD_HEIGHT):
     return image
 
 
+def panel_error_hint(exc):
+    """What to do about an error from the panel or its pins, or None."""
+    text = str(exc)
+    lowered = text.lower()
+    if isinstance(exc, ink.EPDBusyTimeout):
+        return ("The panel did not answer. Check that this is a PhotoPainter and that the "
+                "panel's ribbon cable is pushed fully into its connector.")
+    if isinstance(exc, ImportError) or type(exc).__name__ == "BadPinFactory":
+        missing = getattr(exc, "name", None)
+        return ((f"The Python module {missing} is missing. " if missing else
+                 "No GPIO library could be loaded. ")
+                + "Install them with: sudo apt install python3-gpiozero python3-lgpio python3-spidev")
+    if isinstance(exc, FileNotFoundError) or "spidev" in lowered:
+        return "SPI is off. Turn it on with: sudo raspi-config nonint do_spi 0, then reboot."
+    if isinstance(exc, PermissionError) or "permission denied" in lowered:
+        return "Run it with sudo."
+    if "busy" in lowered or "in use" in lowered:
+        return ("Another program holds the panel's pins, usually Ragnar. Stop it first: "
+                "sudo systemctl stop ragnar")
+    return None
+
+
+def _report(exc):
+    print(f"PhotoPainter panel error: {exc}")
+    hint = panel_error_hint(exc)
+    if hint:
+        print(hint)
+
+
+def _ragnar_running():
+    """True when the ragnar service is active (systemd), so the CLI can say
+    so at once instead of after the gap wait."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", "ragnar"],
+                              timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+def _keep_the_gap(state_path):
+    """Wait until MIN_GAP_FLOOR s have passed since the panel's last refresh
+    (by Ragnar or by this command), as Waveshare asks."""
+    age = refresh_age(state_path)
+    if age is None:
+        return
+    wait = MIN_GAP_FLOOR - age
+    if wait > 0:
+        print(f"The panel refreshed {MIN_GAP_FLOOR - wait:.0f} s ago and Waveshare asks for at "
+              f"least {MIN_GAP_FLOOR} s between refreshes: starting in {wait:.0f} s "
+              "(Ctrl+C to cancel).", flush=True)
+        time.sleep(wait)
+
+
 def main(argv=None):
-    """Check or clear the panel by hand. Ragnar must be stopped first: it
-    holds the panel's pins while it runs."""
+    """Check, clear or switch off the panel by hand. For --test and --clear
+    Ragnar must be stopped first: it holds the panel's pins while it runs."""
     import argparse
+    from resources.waveshare_epd import epdconfig_photopainter as board
     parser = argparse.ArgumentParser(
         description="Check or clear the PhotoPainter's panel. Stop Ragnar first "
                     "(sudo systemctl stop ragnar): it holds the panel's pins.")
@@ -1724,24 +2116,46 @@ def main(argv=None):
     action.add_argument("--clear", action="store_true",
                         help="clear the panel to white, as Waveshare advises before "
                              "storing the frame for a long time")
+    action.add_argument("--power-off", action="store_true",
+                        help="switch the panel's supply off (ragnar.service runs this when "
+                             "it stops)")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if args.power_off:
+        try:
+            switched = board.power_off_panel()
+        except Exception as exc:
+            _report(exc)
+            return 1
+        print("The PhotoPainter panel's supply is off." if switched
+              else "Mock panel: there is no supply to switch off.")
+        return 0
+    state_path = default_state_path()
+    if not board.get_backend().is_mock and _ragnar_running():
+        print("PhotoPainter panel error: Ragnar is running and holds the panel's pins.\n"
+              "Stop it first: sudo systemctl stop ragnar")
+        return 1
+    try:
+        _keep_the_gap(state_path)
+    except KeyboardInterrupt:
+        print("Cancelled; the panel was not touched.")
+        return 1
     epd = ink.EPD()
     try:
         if epd.init() != 0:
-            print("The PhotoPainter panel could not be opened. Is SPI on "
-                  "(sudo raspi-config nonint do_spi 0, then reboot) and Ragnar stopped?")
-            return 1
+            raise RuntimeError("the panel's pins could not be set up")
+        write_last_refresh(state_path)          # counts even if cut off part-way
         if args.clear:
             epd.Clear()
         else:
             epd.display(epd.getbuffer(colour_test_card()))
+        write_last_refresh(state_path)
         epd.sleep()
         print("Done: the panel shows " + ("white." if args.clear else
               "six bars: black, white, yellow, red, blue, green."))
         return 0
     except Exception as exc:
-        print(f"PhotoPainter panel error: {exc}")
+        _report(exc)
         return 1
     finally:
         try:

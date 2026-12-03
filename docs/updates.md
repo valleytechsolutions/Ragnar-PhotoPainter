@@ -77,7 +77,7 @@ in the card and in the console panel underneath it.
 |---|---|---|
 | `offline` | The box could not reach github.com | Check its internet connection and retry |
 | `timeout` | A git command stopped responding and was cancelled | Usually a slow or dropped link; retry when back online |
-| `auth` | `origin` asked for credentials | Point it at the public URL: `git remote set-url origin https://github.com/PierreGode/Ragnar.git` |
+| `auth` | `origin` asked for credentials | Point it at the public URL: `git remote set-url origin https://github.com/valleytechsolutions/Ragnar-PhotoPainter.git` (this fork; upstream Ragnar is `https://github.com/PierreGode/Ragnar.git`) |
 | `disk_full` | Not enough space to pull | Free space — `data/logs` and old captures first |
 | `not_a_repo` | No `.git` (tarball install) **and** upstream unreachable | Check the box's internet connection; the check repairs this by itself once it can reach github.com |
 | `branch_missing` | The tracked branch is gone upstream | Nothing — the updater falls back to the default branch automatically |
