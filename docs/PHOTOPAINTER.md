@@ -89,6 +89,27 @@ photo-frame scripts before, remove their crontab entry (`crontab -e`) first.
 
 ## Install
 
+### The easy way: a ready-to-flash image
+
+The fork's Releases page has `RagnarPhotoPainter-arm64.img.xz`: Raspberry Pi OS
+Lite (64-bit) with Ragnar already installed for the PhotoPainter.
+
+1. In [Raspberry Pi Imager](https://www.raspberrypi.com/software/) choose
+   **Choose OS → Use custom** and pick the downloaded `.img.xz`. Optionally set
+   your Wi-Fi (and your own username and password) in its settings.
+2. Write the card, put it in the PhotoPainter and switch it on. The panel shows
+   Ragnar a few minutes later.
+3. Log in as `ragnar` / `ragnar` (change it with `passwd`); SSH is on. The web
+   UI is at `http://ragnar.local:8000`. With no Wi-Fi set, join the `Ragnar`
+   network (password `ragnarconnect`) and open `http://192.168.4.1:8000` to
+   choose one.
+
+The image is built by `.github/workflows/build-photopainter-image.yml` with
+`scripts/build_photopainter_image.sh`, which runs this installer inside Raspberry
+Pi OS Lite (pushing a `photopainter-image-v*` tag makes a draft release).
+
+### With the installer
+
 On the Pi:
 
 ```bash

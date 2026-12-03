@@ -1,0 +1,141 @@
+name: Build PhotoPainter image
+
+# A ready-to-flash SD-card image for the Waveshare RPi Zero PhotoPainter:
+# Raspberry Pi OS Lite (64-bit) with Ragnar installed for the board's panel.
+# See scripts/build_photopainter_image.sh and docs/PHOTOPAINTER.md.
+#
+#   - a push of a tag photopainter-image-v* builds main and puts the image in a
+#     DRAFT release (visible to the repository's collaborators only, until
+#     someone publishes it);
+#   - "Run workflow" builds any branch, with or without the draft release;
+#   - a push to the photopainter-image branch makes a test build (artifact only).
+
+on:
+  push:
+    tags: ['photopainter-image-v*']
+    branches: [photopainter-image]
+    paths:
+      - 'scripts/build_photopainter_image.sh'
+      - '.github/workflows/build-photopainter-image.yml'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch of Ragnar to put in the image (and to update from later)'
+        type: string
+        default: main
+      release:
+        description: 'Put the image in a draft release'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # the draft release
+
+concurrency:
+  group: photopainter-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Native arm64: the image's programs run in a chroot without emulation.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Settings
+        id: cfg
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            REF='${{ inputs.ref }}'; RELEASE='${{ inputs.release }}'
+          elif [ "${{ github.ref_type }}" = tag ]; then
+            REF=main; RELEASE=true
+          else
+            REF=photopainter-support; RELEASE=false     # test build of the port's branch
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          echo "::notice title=Build::Ragnar from '$REF'; draft release: $RELEASE"
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q parted zerofree xz-utils e2fsprogs
+
+      - name: Build the image
+        env:
+          REF: ${{ steps.cfg.outputs.ref }}
+        run: |
+          sudo --preserve-env=REF OUT="$PWD/out" WORK="$RUNNER_TEMP/work" \
+            bash scripts/build_photopainter_image.sh
+
+      - name: Report
+        if: always()
+        run: |
+          [ -f out/build-info.txt ] && while IFS= read -r l; do echo "::notice title=Image::$l"; done < out/build-info.txt
+          [ -f out/install.log ] && grep -E '\[(ERROR|WARNING)\]|ERROR' out/install.log | tail -40 \
+            | while IFS= read -r l; do echo "::warning title=Installer::${l:0:300}"; done
+          ls -l out 2>/dev/null | while IFS= read -r l; do echo "::notice title=Output::$l"; done
+          true
+
+      - name: Keep the build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            out/install.log
+            out/build-info.txt
+            out/check-dashboard.png
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Keep the image (test builds)
+        if: steps.cfg.outputs.release != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RagnarPhotoPainter-arm64
+          path: |
+            out/RagnarPhotoPainter-arm64.img.xz
+            out/RagnarPhotoPainter-arm64.img.xz.sha256
+          retention-days: 7
+          compression-level: 0
+
+      - name: Draft release
+        if: steps.cfg.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.ref_type }}" = tag ]; then TAG="${{ github.ref_name }}"; else TAG="photopainter-image-build-${{ github.run_number }}"; fi
+          cd out
+          FILES=(RagnarPhotoPainter-arm64.img.xz.sha256)
+          SIZE=$(stat -c %s RagnarPhotoPainter-arm64.img.xz)
+          if [ "$SIZE" -lt 2000000000 ]; then
+            FILES+=(RagnarPhotoPainter-arm64.img.xz)
+            JOIN=""
+          else
+            # A release file may be at most 2 GB.
+            split -b 1900M -d -a 1 RagnarPhotoPainter-arm64.img.xz RagnarPhotoPainter-arm64.img.xz.part
+            FILES+=(RagnarPhotoPainter-arm64.img.xz.part*)
+            JOIN="The image is in parts (GitHub limits a file to 2 GB). Join them first: on macOS or Linux \`cat RagnarPhotoPainter-arm64.img.xz.part* > RagnarPhotoPainter-arm64.img.xz\`; on Windows \`copy /b RagnarPhotoPainter-arm64.img.xz.part0+RagnarPhotoPainter-arm64.img.xz.part1 RagnarPhotoPainter-arm64.img.xz\`."
+          fi
+          {
+            echo "Ready-to-flash image for the **Waveshare RPi Zero PhotoPainter**: Raspberry Pi OS Lite (64-bit) with Ragnar installed for the board's 7.3\" panel."
+            echo
+            echo "An unofficial port. Ragnar is by Pierre Gode: https://github.com/PierreGode/Ragnar"
+            echo
+            [ -n "$JOIN" ] && { echo "$JOIN"; echo; }
+            echo "1. In Raspberry Pi Imager choose **Choose OS → Use custom** and pick \`RagnarPhotoPainter-arm64.img.xz\`. Optionally set your Wi-Fi in the settings."
+            echo "2. Write the card, put it in the PhotoPainter and switch it on. The panel shows Ragnar a few minutes later."
+            echo "3. Login: \`ragnar\` / \`ragnar\` (change it with \`passwd\`). Web UI: \`http://ragnar.local:8000\`. With no Wi-Fi set, join the \`Ragnar\` network (password \`ragnarconnect\`) and open \`http://192.168.4.1:8000\`."
+            echo
+            echo "Details: docs/PHOTOPAINTER.md. Build info:"
+            echo '```'
+            cat build-info.txt
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" --draft --target "${{ github.sha }}" \
+            --title "PhotoPainter image ($(date -u +%Y-%m-%d))" --notes-file notes.md "${FILES[@]}"
+          echo "::notice title=Release::draft release $TAG created"
