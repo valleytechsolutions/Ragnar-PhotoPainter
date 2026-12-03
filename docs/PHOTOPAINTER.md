@@ -106,7 +106,8 @@ Lite (64-bit) with Ragnar already installed for the PhotoPainter.
 
 The image is built by `.github/workflows/build-photopainter-image.yml` with
 `scripts/build_photopainter_image.sh`, which runs this installer inside Raspberry
-Pi OS Lite (pushing a `photopainter-image-v*` tag makes a draft release).
+Pi OS Lite (pushing a `photopainter-image-v*` tag, or the
+`photopainter-image-release` branch, makes a draft release).
 
 ### With the installer
 

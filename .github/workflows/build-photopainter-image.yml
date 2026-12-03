@@ -4,16 +4,17 @@ name: Build PhotoPainter image
 # Raspberry Pi OS Lite (64-bit) with Ragnar installed for the board's panel.
 # See scripts/build_photopainter_image.sh and docs/PHOTOPAINTER.md.
 #
-#   - a push of a tag photopainter-image-v* builds main and puts the image in a
-#     DRAFT release (visible to the repository's collaborators only, until
-#     someone publishes it);
+#   - a push of a tag photopainter-image-v*, or of the branch
+#     photopainter-image-release, builds main and puts the image in a DRAFT
+#     release (visible to the repository's collaborators only, until someone
+#     publishes it);
 #   - "Run workflow" builds any branch, with or without the draft release;
 #   - a push to the photopainter-image branch makes a test build (artifact only).
 
 on:
   push:
     tags: ['photopainter-image-v*']
-    branches: [photopainter-image]
+    branches: [photopainter-image, photopainter-image-release]
     paths:
       - 'scripts/build_photopainter_image.sh'
       - '.github/workflows/build-photopainter-image.yml'
@@ -49,7 +50,7 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name }}" = workflow_dispatch ]; then
             REF='${{ inputs.ref }}'; RELEASE='${{ inputs.release }}'
-          elif [ "${{ github.ref_type }}" = tag ]; then
+          elif [ "${{ github.ref_type }}" = tag ] || [ "${{ github.ref_name }}" = photopainter-image-release ]; then
             REF=main; RELEASE=true
           else
             REF=photopainter-support; RELEASE=false     # test build of the port's branch
@@ -69,6 +70,7 @@ jobs:
         run: |
           sudo --preserve-env=REF OUT="$PWD/out" WORK="$RUNNER_TEMP/work" \
             bash scripts/build_photopainter_image.sh
+          sudo chown -R "$(id -u):$(id -g)" out    # the later steps write next to the image
 
       - name: Report
         if: always()
